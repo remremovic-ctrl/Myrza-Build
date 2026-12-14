@@ -4,6 +4,7 @@ extends RefCounted
 var defs := {}        # id -> [имя модели, имя txd]
 var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
+var max_texture := 256   # большие текстуры уменьшаются: экономия памяти телефона
 const IMPORTS := "user://imports"
 var _meshes := {}
 var _textures := {}
@@ -435,5 +436,9 @@ func _read_texture(b: PackedByteArray, p: int, out: Dictionary) -> void:
 			for k in 4:
 				rgba[i * 4 + k] = c[k]
 		img = Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, rgba)
+	var largest := maxi(img.get_width(), img.get_height())
+	if largest > max_texture:
+		var k := float(max_texture) / largest
+		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)))
 	img.generate_mipmaps()
 	out[tex_name] = [ImageTexture.create_from_image(img), alpha]

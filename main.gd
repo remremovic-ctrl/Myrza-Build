@@ -24,7 +24,13 @@ var dirty := false
 var autosave_needed := false
 var current_path := ""
 var step := 1.0
-var snap := true
+var snap := false
+var move_speed := 1.0
+var draw_distance := 1500.0
+var repeat_timer := Timer.new()
+var repeat_action := Callable()
+var placeholder_mesh := BoxMesh.new()
+var snap_button: Button
 var tool_mode: int = Tool.MOVE
 var picked: Array = []      # все выделенные; selected - активный из них
 var multi := false
@@ -102,6 +108,10 @@ func _ready() -> void:
 		recent = config.get_value("main", "recent", [])
 		dynamic = config.get_value("main", "dynamic", false)
 		ui_scale = config.get_value("main", "ui_scale", 1.0)
+		move_speed = config.get_value("main", "move_speed", 1.0)
+		draw_distance = config.get_value("main", "draw_distance", 1500.0)
+		assets.max_texture = config.get_value("main", "max_texture", 256)
+		_update_camera()
 		get_window().content_scale_factor = ui_scale
 		var folder: String = config.get_value("main", "game", "")
 		if folder != "" and DirAccess.dir_exists_absolute(folder):
@@ -111,6 +121,10 @@ func _ready() -> void:
 	press_timer.timeout.connect(_on_long_press)
 	add_child(press_timer)
 	assets.merge_imports()
+	repeat_timer.timeout.connect(func():
+		repeat_timer.wait_time = 0.08
+		repeat_action.call())
+	add_child(repeat_timer)
 	start_screen.popup_centered.call_deferred()
 
 
@@ -123,7 +137,7 @@ func _notification(what: int) -> void:
 
 func _build_world() -> void:
 	add_child(camera)
-	camera.far = 6000.0
+	camera.near = 0.5
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-55, 35, 0)
 	add_child(sun)
@@ -145,12 +159,12 @@ func _build_world() -> void:
 
 	var lines := ImmediateMesh.new()
 	lines.surface_begin(Mesh.PRIMITIVE_LINES)
-	for i in range(-20, 21):
-		var at := i * 10.0
-		lines.surface_add_vertex(Vector3(at, 0, -200))
-		lines.surface_add_vertex(Vector3(at, 0, 200))
-		lines.surface_add_vertex(Vector3(-200, 0, at))
-		lines.surface_add_vertex(Vector3(200, 0, at))
+	for i in range(-35, 36):
+		var at := i * 100.0
+		lines.surface_add_vertex(Vector3(at, 0, -3500))
+		lines.surface_add_vertex(Vector3(at, 0, 3500))
+		lines.surface_add_vertex(Vector3(-3500, 0, at))
+		lines.surface_add_vertex(Vector3(3500, 0, at))
 	lines.surface_end()
 	grid.mesh = lines
 	grid.material_override = _flat(Color(0.6, 0.6, 0.6, 0.25))
@@ -247,6 +261,7 @@ func _build_ui() -> void:
 		["Восстановить автосохранение", func(): _unless_dirty("Заменить сцену автосохранением?", _restore)],
 		[],
 		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
+		["Экспорт выделенного в GLB...", func(): _ask_file(true, ["*.glb"], _export_picked)],
 		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
 		[],
 		["Статистика карты", _statistics],
@@ -297,6 +312,10 @@ func _build_ui() -> void:
 		["Сбоку", _view.bind(PI / 2.0, 0.0)],
 		["Перспектива / орто", _toggle_ortho],
 		["К выбранному", _focus],
+		["Вся карта", _view_all],
+		["Скорость перемещения", _cycle_speed],
+		["Дальность прорисовки", _cycle_distance],
+		["Качество текстур", _cycle_textures],
 		["Перейти к координатам...", _open_goto],
 		[],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
@@ -322,7 +341,7 @@ func _build_ui() -> void:
 	middle.add_child(scroll)
 	var tools := _box(scroll, VBoxContainer.new())
 	var group := ButtonGroup.new()
-	var titles := ["Выбор", "Двигать", "Вращать", "Размер"]
+	var titles := ["Камера", "Двигать", "Вращать", "Размер"]
 	for i in titles.size():
 		var b := _button(tools, titles[i], _set_tool.bind(i))
 		b.custom_minimum_size = Vector2(112, 52)
@@ -353,8 +372,12 @@ func _build_ui() -> void:
 	_button(quick, "−X", _attach.bind(Vector3(-1, 0, 0)))
 	_button(quick, "+Y", _attach.bind(Vector3(0, 1, 0)))
 	_button(quick, "−Y", _attach.bind(Vector3(0, -1, 0)))
-	_button(quick, "▲", _lift.bind(1.0))
-	_button(quick, "▼", _lift.bind(-1.0))
+	_hold_button(quick, "←", _move_screen.bind(Vector2(-1, 0)))
+	_hold_button(quick, "→", _move_screen.bind(Vector2(1, 0)))
+	_hold_button(quick, "↑", _move_screen.bind(Vector2(0, 1)))
+	_hold_button(quick, "↓", _move_screen.bind(Vector2(0, -1)))
+	_hold_button(quick, "Выше", _lift.bind(1.0))
+	_hold_button(quick, "Ниже", _lift.bind(-1.0))
 	_button(quick, "Скрыть", _hide)
 	_button(quick, "Удалить", _delete)
 	_button(quick, "✕", _select.bind(-1))
@@ -371,6 +394,8 @@ func _build_ui() -> void:
 	steps.select(1)
 	steps.item_selected.connect(func(i): step = [0.1, 1.0, 10.0][i])
 	bottom.add_child(steps)
+	snap_button = _button(bottom, "Привязка", _toggle_snap)
+	snap_button.toggle_mode = true
 	status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	status.text = "Файл → Папка игры, затем Файл → Открыть."
@@ -504,12 +529,36 @@ func _scale_ui(delta: float) -> void:
 	_set_config("ui_scale", ui_scale)
 
 
-func _lift(direction: float) -> void:
+## Кнопка, которая повторяет действие, пока её держат. Вся серия отменяется за раз.
+func _hold_button(parent: Node, title: String, action: Callable) -> void:
+	var b := _button(parent, title, func(): pass)
+	b.button_down.connect(func():
+		if selected < 0:
+			return
+		_remember()
+		action.call()
+		repeat_action = action
+		repeat_timer.wait_time = 0.4
+		repeat_timer.start())
+	b.button_up.connect(repeat_timer.stop)
+
+
+func _move_by(delta: Vector3) -> void:
 	if selected < 0:
+		repeat_timer.stop()
 		return
-	_remember()
-	_transform_picked(_snapshot(), Vector3(0, 0, direction * step), -1, 0.0)
-	_changed()
+	_transform_picked(_snapshot(), delta, -1, 0.0)
+	_moved_picked()
+
+
+func _lift(direction: float) -> void:
+	_move_by(Vector3(0, 0, direction * step))
+
+
+## Стрелки: направление на экране, выровненное по ближайшей оси карты.
+func _move_screen(direction: Vector2) -> void:
+	var turn := snappedf(yaw, PI / 2.0)
+	_move_by(Vector3(direction.x, direction.y, 0).rotated(Vector3(0, 0, 1), turn) * step)
 
 
 func _show_dialog(mode: int, filters: Array, action: Callable) -> void:
@@ -718,8 +767,13 @@ func _load_glb(path: String) -> Node3D:
 	return doc.generate_scene(state) as Node3D
 
 
+func _node_key(o: Dictionary) -> String:
+	return "%d|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", "")]
+
+
 func _make_node(o: Dictionary) -> Node3D:
 	var holder := Node3D.new()
+	holder.set_meta("key", _node_key(o))
 	if o.model < 0:
 		if o.glb.get_extension().to_lower() == "dff":
 			var custom := assets.mesh_from_file(o.glb)
@@ -739,17 +793,17 @@ func _make_node(o: Dictionary) -> Node3D:
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
 			holder.add_child(mi)
-	holder.visible = not o.get("hidden", false)
 	if holder.get_child_count() == 0:
 		var box := MeshInstance3D.new()
-		box.mesh = BoxMesh.new()
+		box.mesh = placeholder_mesh
 		box.set_meta("placeholder", true)
 		holder.add_child(box)
-		var label := Label3D.new()
-		label.text = str(o.model)
-		label.position.y = 1.0
-		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		holder.add_child(label)
+		if objects.size() <= 300:
+			var label := Label3D.new()
+			label.text = str(o.model)
+			label.position.y = 1.0
+			label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			holder.add_child(label)
 	add_child(holder)
 	_place(holder, o)
 	return holder
@@ -757,15 +811,33 @@ func _make_node(o: Dictionary) -> Node3D:
 
 func _place(node: Node3D, o: Dictionary) -> void:
 	var size: float = o.get("scale", 1.0)
+	node.visible = not o.get("hidden", false)
 	node.transform = Transform3D(_basis(o.rot).scaled_local(Vector3.ONE * size), _to_godot(o.pos))
 
 
-func _rebuild() -> void:
+## Готовые узлы используются повторно, поэтому отмена на большой карте быстрая.
+func _rebuild(force := false) -> void:
+	var pool := {}
 	for n in nodes:
-		n.queue_free()
-	nodes.clear()
+		if force:
+			n.queue_free()
+			continue
+		var old: String = n.get_meta("key")
+		if not pool.has(old):
+			pool[old] = []
+		pool[old].append(n)
+	nodes = []
 	for o in objects:
-		nodes.append(_make_node(o))
+		var key := _node_key(o)
+		if pool.has(key) and not pool[key].is_empty():
+			var reused: Node3D = pool[key].pop_back()
+			_place(reused, o)
+			nodes.append(reused)
+		else:
+			nodes.append(_make_node(o))
+	for list in pool.values():
+		for n in list:
+			n.queue_free()
 	_select(mini(selected, objects.size() - 1))
 	_refresh_outliner()
 
@@ -780,6 +852,8 @@ static func _meshes_of(root: Node) -> Array:
 
 
 func _bounds(node: Node3D) -> AABB:
+	if node.has_meta("bounds"):
+		return node.get_meta("bounds")
 	var box := AABB()
 	var first := true
 	var inverse := node.global_transform.affine_inverse()
@@ -787,6 +861,7 @@ func _bounds(node: Node3D) -> AABB:
 		var part: AABB = (inverse * mi.global_transform) * mi.get_aabb()
 		box = part if first else box.merge(part)
 		first = false
+	node.set_meta("bounds", box)
 	return box
 
 
@@ -813,23 +888,44 @@ func _marker_transform(node: Node3D) -> Transform3D:
 	return node.global_transform * Transform3D(Basis.from_scale(box.size.max(Vector3.ONE * 0.2) * 1.03), box.get_center())
 
 
-func _refresh_selection() -> void:
+func _update_markers() -> void:
 	for child in extra_markers.get_children():
 		child.queue_free()
 	marker.visible = selected >= 0
-	if selected >= 0:
-		marker.global_transform = _marker_transform(nodes[selected])
+	if selected < 0:
+		return
+	marker.global_transform = _marker_transform(nodes[selected])
+	if picked.size() < 2:
+		return
+	var boxes: Array = []
+	if picked.size() <= 30:
 		for i in picked:
 			if i != selected:
-				var copy := MeshInstance3D.new()
-				copy.mesh = marker.mesh
-				copy.material_override = marker.material_override
-				extra_markers.add_child(copy)
-				copy.global_transform = _marker_transform(nodes[i])
+				boxes.append(_marker_transform(nodes[i]))
+	else:
+		# Для большой группы одна общая рамка: так не тормозит.
+		var all := AABB(nodes[selected].position, Vector3.ZERO)
+		for i in picked:
+			all = all.expand(nodes[i].position)
+		all = all.grow(2.0)
+		boxes.append(Transform3D(Basis.from_scale(all.size), all.get_center()))
+	for place in boxes:
+		var copy := MeshInstance3D.new()
+		copy.mesh = marker.mesh
+		copy.material_override = marker.material_override
+		extra_markers.add_child(copy)
+		copy.global_transform = place
+
+
+func _refresh_selection() -> void:
+	_update_markers()
+	var chosen := {}
+	for i in picked:
+		chosen[i] = true
 	outliner.deselect_all()
 	for row in outliner.item_count:
 		var index: int = outliner.get_item_metadata(row)
-		outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45) if picked.has(index) else Color(0, 0, 0, 0))
+		outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45) if chosen.has(index) else Color(0, 0, 0, 0))
 		if index == selected:
 			outliner.select(row)
 			outliner.ensure_current_is_visible()
@@ -886,6 +982,15 @@ func _changed() -> void:
 	for i in picked:
 		_place(nodes[i], objects[i])
 	_refresh_selection()
+
+
+## Только положение: список объектов не трогаем, чтобы палец не тормозил.
+func _moved_picked() -> void:
+	for i in picked:
+		_place(nodes[i], objects[i])
+	_update_markers()
+	_update_gizmo()
+	_update_properties()
 
 
 func _append(o: Dictionary) -> void:
@@ -968,6 +1073,7 @@ func _align() -> void:
 
 func _toggle_snap() -> void:
 	snap = not snap
+	snap_button.set_pressed_no_signal(snap)
 	_say("Привязка к шагу: " + ("включена" if snap else "выключена"))
 
 
@@ -1203,10 +1309,19 @@ func _load_game(path: String) -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	var report := assets.scan(path)
+	_drop_nodes()
 	if not assets.defs.is_empty():
 		_set_config("game", path)
 	_rebuild()
 	_say(report)
+
+
+func _drop_nodes() -> void:
+	for n in nodes:
+		n.queue_free()
+	nodes = []
+	selected = -1
+	picked = []
 
 
 func _reset_document() -> void:
@@ -1303,8 +1418,8 @@ func _import_zip(path: String) -> void:
 		_open_pack(placed)
 		return
 	if has_game:
-		assets.merge(folder)
-		_rebuild()
+		assets.merge_imports()
+		_rebuild(true)
 	if not maps.is_empty():
 		maps.sort()
 		await _open_file(maps[0])
@@ -1341,6 +1456,7 @@ func _placements(path: String) -> Array:
 
 func _open_pack(placed: Array) -> void:
 	assets.merge_imports()
+	_drop_nodes()
 	map = MapIO.new()
 	objects = placed
 	current_path = ""
@@ -1491,6 +1607,52 @@ func _export_map(path: String) -> void:
 		status.text += "\nБез модели (не попали в GLB): %d" % missing
 
 
+func _export_picked(path: String) -> void:
+	if picked.is_empty():
+		_say("Сначала выделите объекты")
+		return
+	var root := Node3D.new()
+	for i in picked:
+		root.add_child(_clean_copy(nodes[i], nodes[i].global_transform))
+	_write_glb(root, path)
+
+
+func _view_all() -> void:
+	if nodes.is_empty():
+		return
+	var all := AABB(nodes[0].position, Vector3.ZERO)
+	for n in nodes:
+		all = all.expand(n.position)
+	target = all.get_center()
+	distance = clampf(all.size.length() * 0.8, 40.0, 9000.0)
+	_update_camera()
+
+
+static func _next(list: Array, value: Variant) -> Variant:
+	return list[(list.find(value) + 1) % list.size()]
+
+
+func _cycle_speed() -> void:
+	move_speed = _next([0.3, 1.0, 3.0], move_speed)
+	_set_config("move_speed", move_speed)
+	_say("Скорость перемещения: " + {0.3: "точно", 1.0: "обычно", 3.0: "быстро"}.get(move_speed, "обычно"))
+
+
+func _cycle_distance() -> void:
+	draw_distance = _next([500.0, 1500.0, 4000.0, 10000.0], draw_distance)
+	_set_config("draw_distance", draw_distance)
+	_update_camera()
+	_say("Дальность прорисовки: %d м" % int(draw_distance))
+
+
+func _cycle_textures() -> void:
+	assets.max_texture = _next([128, 256, 1024], assets.max_texture)
+	_set_config("max_texture", assets.max_texture)
+	assets.merge_imports()
+	_rebuild(true)
+	_say("Текстуры до %d пикселей" % assets.max_texture)
+
+
 func _export_model(path: String) -> void:
 	if selected < 0:
 		_say("Сначала выберите объект")
@@ -1505,7 +1667,9 @@ func _update_camera() -> void:
 	var rotation_basis := Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ)
 	camera.transform = Transform3D(rotation_basis, target + rotation_basis.z * distance)
 	camera.size = distance * 0.9
-	grid.position = target.snapped(Vector3(10, 1, 10))
+	grid.position = Vector3(0, snappedf(target.y, 1.0), 0)
+	# Дальние объекты не рисуются, но при отдалении дальность растёт.
+	camera.far = maxf(draw_distance, distance * 1.6 + 300.0)
 	_update_gizmo()
 
 
@@ -1556,8 +1720,6 @@ func _unhandled_input(event: InputEvent) -> void:
 					return
 				if fingers_max == 1 and moved < 12.0:
 					_tap(event.position)
-				elif drag_saved:
-					_refresh_outliner()
 	elif event is InputEventScreenDrag and touches.has(event.index):
 		moved += event.relative.length()
 		if moved >= 12.0:
@@ -1567,7 +1729,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				yaw -= event.relative.x * 0.006
 				pitch = clampf(pitch - event.relative.y * 0.006, -1.55, 1.55)
 				_update_camera()
-			elif moved >= 8.0:
+			elif moved >= 12.0:
 				_drag(event.position)
 		elif touches.size() == 2:
 			var other := Vector2.ZERO
@@ -1577,14 +1739,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			var before: float = touches[event.index].distance_to(other)
 			var after: float = event.position.distance_to(other)
 			if after > 1.0:
-				distance = clampf(distance * before / after, 2.0, 2000.0)
+				distance = clampf(distance * before / after, 2.0, 9000.0)
+			# поворот двумя пальцами
+			var old_angle: float = (touches[event.index] - other).angle()
+			var new_angle: float = (event.position - other).angle()
+			yaw += wrapf(new_angle - old_angle, -PI, PI)
 			var shift: Vector2 = event.relative * 0.5 * distance * 0.0015
 			target += -camera.global_transform.basis.x * shift.x + camera.global_transform.basis.y * shift.y
 			_update_camera()
 		touches[event.index] = event.position
 
 
-## Решает, что будет двигать палец: стрелку, сам объект или камеру.
+## Решает, что будет двигать палец. В режимах правки выделенное двигается из любого места экрана.
 func _begin_drag(screen: Vector2) -> void:
 	drag_kind = "camera"
 	drag_saved = false
@@ -1596,10 +1762,9 @@ func _begin_drag(screen: Vector2) -> void:
 	if drag_axis >= 0:
 		drag_kind = "axis"
 		drag_screen = camera.unproject_position(center + AXES[drag_axis]) - camera.unproject_position(center)
-	elif tool_mode == Tool.MOVE and _hit(selected, screen) >= 0.0:
-		drag_kind = "plane"
 	else:
-		return
+		drag_kind = "free"
+		drag_axis = 2
 	drag_start = objects[selected].duplicate(true)
 	drag_starts = _snapshot()
 
@@ -1627,13 +1792,12 @@ func _drag(screen: Vector2) -> void:
 	var pos: Vector3 = drag_start.pos
 	var rot: Vector3 = drag_start.rot
 	var size: float = drag_start.get("scale", 1.0)
-	if drag_kind == "plane":
-		var plane := Plane(Vector3.UP, _to_godot(pos).y)
-		var a = plane.intersects_ray(camera.project_ray_origin(drag_origin), camera.project_ray_normal(drag_origin))
-		var b = plane.intersects_ray(camera.project_ray_origin(screen), camera.project_ray_normal(screen))
-		if a == null or b == null:
-			return
-		var delta := _to_gta(b - a)
+	if drag_kind == "free" and tool_mode == Tool.MOVE:
+		var right := camera.global_transform.basis.x
+		right.y = 0.0
+		right = right.normalized()
+		var forward := Vector3.UP.cross(right)
+		var delta := _to_gta((right * total.x - forward * total.y) * distance * 0.0016 * move_speed)
 		if snap:
 			delta = delta.snapped(Vector3.ONE * step)
 		pos += delta
@@ -1658,10 +1822,10 @@ func _drag(screen: Vector2) -> void:
 			if objects[i].model < 0:
 				objects[i]["scale"] = float(drag_starts[i].get("scale", 1.0)) * factor
 	else:
-		var turn := wrapf(rot[drag_axis] - drag_start.rot[drag_axis], -180.0, 180.0) if tool_mode == Tool.ROTATE and drag_kind == "axis" else 0.0
-		var axis := drag_axis if tool_mode == Tool.ROTATE and drag_kind == "axis" else -1
+		var turn := wrapf(rot[drag_axis] - drag_start.rot[drag_axis], -180.0, 180.0) if tool_mode == Tool.ROTATE else 0.0
+		var axis := drag_axis if tool_mode == Tool.ROTATE else -1
 		_transform_picked(drag_starts, pos - drag_start.pos, axis, turn)
-	_changed()
+	_moved_picked()
 
 
 ## Расстояние до объекта под пальцем или -1.

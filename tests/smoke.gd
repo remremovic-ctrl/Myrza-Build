@@ -41,6 +41,49 @@ func _run() -> void:
 	if absf(main.objects[0].rot.z + 90.0) > 0.1 or main.nodes[0].get_child(0).has_meta("placeholder"):
 		_fail("pack: rotation or node, rot = %s" % main.objects[0].rot)
 		return
+	# Экспорт GLB и повторное чтение.
+	main._export_map("user://test.glb")
+	await process_frame
+	var back = main._load_glb("user://test.glb")
+	if back == null or main._meshes_of(back).is_empty():
+		_fail("glb export")
+		return
+	back.free()
+	# Большая карта: открыть, выделить всё, подвинуть пальцем, отменить.
+	var lines := PackedStringArray()
+	for i in 3000:
+		lines.append("CreateObject(19379, %d.0, %d.0, 3.0, 0.0, 0.0, 0.0);" % [(i % 60) * 100 - 3000, (i / 60) * 100 - 2500])
+	var big := FileAccess.open("user://big.pwn", FileAccess.WRITE)
+	big.store_string("\n".join(lines))
+	big.close()
+	var started := Time.get_ticks_msec()
+	main._open_file("user://big.pwn")
+	for i in 10:
+		await process_frame
+	main._view_all()
+	main._select_all()
+	main._set_tool(1)
+	var before: Vector3 = main.objects[10].pos
+	main._begin_drag(Vector2(600, 300))
+	main.moved = 100.0
+	for i in 20:
+		main._drag(Vector2(600 + i * 5, 300))
+	if main.objects.size() != 3000 or main.objects[10].pos.is_equal_approx(before):
+		_fail("big map drag")
+		return
+	main._undo()
+	if not main.objects[10].pos.is_equal_approx(before):
+		_fail("undo")
+		return
+	main._select_all()
+	var x: float = main.objects[0].pos.x
+	main._remember()
+	main._lift(1.0)
+	main._move_screen(Vector2(1, 0))
+	if is_equal_approx(main.objects[0].pos.x, x) and is_equal_approx(main.objects[0].pos.z, 3.0):
+		_fail("buttons")
+		return
+	print("big map, ms: ", Time.get_ticks_msec() - started)
 	print("SMOKE OK")
 	quit(0)
 
