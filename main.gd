@@ -268,7 +268,7 @@ func _build_ui() -> void:
 	_menu(top, "Добавить", [
 		["Объект игры...", _open_browser],
 		["GLB-модель...", func(): _ask_file(false, ["*.glb"], _add_glb)],
-		["Из ZIP или DFF...", func(): _ask_file(false, ["*.zip,*.dff,*.glb"], _open_file)],
+		["Из ZIP или DFF...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip,*.dff,*.glb"], _open_file))],
 	])
 	_menu(top, "Объект", [
 		["Копия", _copy_selected],
