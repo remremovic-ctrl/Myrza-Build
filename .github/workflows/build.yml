@@ -1,0 +1,37 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    container:
+      image: barichello/godot-ci:4.5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Godot settings
+        run: |
+          mkdir -p ~/.local/share/godot ~/.config
+          cp -r /root/.local/share/godot/export_templates ~/.local/share/godot/
+          cp -r /root/.config/godot ~/.config/
+
+      - name: Check scripts
+        shell: bash
+        run: |
+          godot --headless --import 2>&1 | tee check.log
+          godot --headless --quit-after 120 2>&1 | tee -a check.log
+          if grep -E "SCRIPT ERROR|Parse Error" check.log; then exit 1; fi
+
+      - name: Export APK
+        run: |
+          mkdir -p build
+          godot --headless --export-debug "Android" build/MyrzaBuild.apk
+          test -f build/MyrzaBuild.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyrzaBuild-apk
+          path: build/MyrzaBuild.apk

@@ -1,0 +1,1607 @@
+extends Node3D
+## Редактор: 3D-вид, интерфейс в духе Blender, манипуляторы, файлы, GLB.
+
+const MapIO = preload("res://map_io.gd")
+const GameAssets = preload("res://game_assets.gd")
+
+enum Tool { SELECT, MOVE, ROTATE, SCALE }
+
+const SETTINGS := "user://settings.cfg"
+const AUTOSAVE := "user://autosave.json"
+## Оси GTA (X, Y, Z) в координатах Godot.
+const AXES: Array[Vector3] = [Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)]
+const AXIS_COLORS: Array[Color] = [Color(0.95, 0.25, 0.3), Color(0.45, 0.85, 0.2), Color(0.25, 0.55, 1.0)]
+
+var map := MapIO.new()
+var assets := GameAssets.new()
+var objects: Array = []   # игра: model, pos, rot, src; GLB: model=-1, glb, pos, rot, scale
+var nodes: Array = []     # узлы сцены, по порядку objects
+var selected := -1
+var history: Array = []
+var future: Array = []
+var dirty := false
+var autosave_needed := false
+var current_path := ""
+var step := 1.0
+var snap := true
+var tool_mode: int = Tool.MOVE
+var picked: Array = []      # все выделенные; selected - активный из них
+var multi := false
+var recent: Array = []      # недавно добавленные модели
+var dynamic := false        # новые строки как CreateDynamicObject
+var drag_starts := {}
+var press_timer := Timer.new()
+var long_fired := false
+var last_tap := 0
+var last_tap_pos := Vector2.ZERO
+var ui_scale := 1.0
+var quick := HFlowContainer.new()
+var context := PopupMenu.new()
+var start_screen := AcceptDialog.new()
+
+# камера
+var camera := Camera3D.new()
+var target := Vector3.ZERO
+var yaw := 0.6
+var pitch := -0.7
+var distance := 40.0
+
+# касания
+var touches := {}
+var moved := 0.0
+var fingers_max := 0
+var drag_kind := "camera"   # "camera", "axis", "plane"
+var drag_axis := -1
+var drag_origin := Vector2.ZERO
+var drag_screen := Vector2.ZERO
+var drag_start := {}
+var drag_saved := false
+
+# сцена и интерфейс
+var marker := MeshInstance3D.new()
+var gizmo := Node3D.new()
+var grid := MeshInstance3D.new()
+var ui := Control.new()
+var status := Label.new()
+var outliner := ItemList.new()
+var search := LineEdit.new()
+var side_panel := PanelContainer.new()
+var name_label := Label.new()
+var color_button := ColorPickerButton.new()
+var spins: Array[SpinBox] = []   # pos XYZ, rot XYZ, размер
+var tool_buttons: Array[Button] = []
+var dialog := FileDialog.new()
+var dialog_action := Callable()
+var confirm := ConfirmationDialog.new()
+var confirm_action := Callable()
+var browser := AcceptDialog.new()
+var browser_search := LineEdit.new()
+var browser_list := ItemList.new()
+var browser_replace := false
+var extra_markers := Node3D.new()
+var array_dialog := AcceptDialog.new()
+var array_spins: Array[SpinBox] = []
+var goto_dialog := AcceptDialog.new()
+var goto_input := LineEdit.new()
+
+
+func _ready() -> void:
+	get_tree().quit_on_go_back = false
+	OS.request_permissions()
+	_build_world()
+	_build_ui()
+	_update_camera()
+	var timer := Timer.new()
+	timer.wait_time = 60.0
+	timer.autostart = true
+	timer.timeout.connect(_autosave)
+	add_child(timer)
+	var config := ConfigFile.new()
+	if config.load(SETTINGS) == OK:
+		recent = config.get_value("main", "recent", [])
+		dynamic = config.get_value("main", "dynamic", false)
+		ui_scale = config.get_value("main", "ui_scale", 1.0)
+		get_window().content_scale_factor = ui_scale
+		var folder: String = config.get_value("main", "game", "")
+		if folder != "" and DirAccess.dir_exists_absolute(folder):
+			_load_game(folder)
+	press_timer.one_shot = true
+	press_timer.wait_time = 0.5
+	press_timer.timeout.connect(_on_long_press)
+	add_child(press_timer)
+	start_screen.popup_centered.call_deferred()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		_unless_dirty("Выйти без сохранения?", func(): get_tree().quit())
+	elif what == NOTIFICATION_APPLICATION_PAUSED:
+		_autosave()
+
+
+func _build_world() -> void:
+	add_child(camera)
+	camera.far = 6000.0
+	var sun := DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-55, 35, 0)
+	add_child(sun)
+	var env := WorldEnvironment.new()
+	env.environment = Environment.new()
+	env.environment.background_mode = Environment.BG_COLOR
+	env.environment.background_color = Color(0.22, 0.22, 0.23)
+	env.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.environment.ambient_light_color = Color.WHITE
+	env.environment.ambient_light_energy = 0.5
+	add_child(env)
+
+	marker.mesh = BoxMesh.new()
+	var glow := _flat(Color(1.0, 0.6, 0.1, 0.22))
+	marker.material_override = glow
+	marker.visible = false
+	add_child(marker)
+	add_child(extra_markers)
+
+	var lines := ImmediateMesh.new()
+	lines.surface_begin(Mesh.PRIMITIVE_LINES)
+	for i in range(-20, 21):
+		var at := i * 10.0
+		lines.surface_add_vertex(Vector3(at, 0, -200))
+		lines.surface_add_vertex(Vector3(at, 0, 200))
+		lines.surface_add_vertex(Vector3(-200, 0, at))
+		lines.surface_add_vertex(Vector3(200, 0, at))
+	lines.surface_end()
+	grid.mesh = lines
+	grid.material_override = _flat(Color(0.6, 0.6, 0.6, 0.25))
+	add_child(grid)
+
+	for axis in 3:
+		var material := _flat(AXIS_COLORS[axis])
+		material.no_depth_test = true
+		material.render_priority = 10
+		var turn := Basis(Quaternion(Vector3.UP, AXES[axis]))
+		var shaft := CylinderMesh.new()
+		shaft.top_radius = 0.025
+		shaft.bottom_radius = 0.025
+		shaft.height = 1.0
+		var tip := BoxMesh.new()
+		tip.size = Vector3.ONE * 0.16
+		for part in [[shaft, 0.5], [tip, 1.0]]:
+			var mi := MeshInstance3D.new()
+			mi.mesh = part[0]
+			mi.material_override = material
+			mi.transform = Transform3D(turn, AXES[axis] * float(part[1]))
+			gizmo.add_child(mi)
+	gizmo.visible = false
+	add_child(gizmo)
+
+
+static func _flat(color: Color) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	return m
+
+
+# ---------- интерфейс ----------
+
+func _button(parent: Node, title: String, action: Callable) -> Button:
+	var b := Button.new()
+	b.text = title
+	b.custom_minimum_size = Vector2(64, 48)
+	b.focus_mode = Control.FOCUS_NONE
+	b.pressed.connect(action)
+	parent.add_child(b)
+	return b
+
+
+## items: [[название, действие], [], ...] - пустой массив это разделитель.
+func _menu(parent: Node, title: String, items: Array) -> void:
+	var button := MenuButton.new()
+	button.text = title
+	button.flat = false
+	button.custom_minimum_size = Vector2(100, 48)
+	parent.add_child(button)
+	var popup := button.get_popup()
+	for i in items.size():
+		if items[i].is_empty():
+			popup.add_separator()
+		else:
+			popup.add_item(items[i][0], i)
+	popup.id_pressed.connect(func(id): items[id][1].call())
+
+
+func _box(parent: Node, box: BoxContainer) -> BoxContainer:
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(box)
+	return box
+
+
+func _build_ui() -> void:
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	var theme := Theme.new()
+	theme.default_font_size = 18
+	theme.set_constant("v_separation", "PopupMenu", 20)
+	ui.theme = theme
+	ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(ui)
+
+	var root := _box(ui, VBoxContainer.new())
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	# верхнее меню
+	var top_panel := PanelContainer.new()
+	root.add_child(top_panel)
+	var top := _box(top_panel, HBoxContainer.new())
+	_menu(top, "Файл", [
+		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
+		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, ["*.pwn,*.map,*.inc,*.txt", "*.json"], _open_file))],
+		["Сохранить", _save],
+		["Сохранить как PWN...", func(): _ask_file(true, ["*.pwn"], _save_map.bind("pwn"))],
+		["Сохранить как MAP...", func(): _ask_file(true, ["*.map"], _save_map.bind("map"))],
+		["Сохранить сцену...", func(): _ask_file(true, ["*.json"], _save_scene)],
+		["Восстановить автосохранение", func(): _unless_dirty("Заменить сцену автосохранением?", _restore)],
+		[],
+		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
+		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
+		[],
+		["Статистика карты", _statistics],
+		["Новые строки: обычные / Dynamic", _toggle_dynamic],
+		["Папка игры...", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _load_game)],
+	])
+	_menu(top, "Правка", [
+		["Отменить", _undo],
+		["Повторить", _redo],
+		[],
+		["Привязка к шагу вкл/выкл", _toggle_snap],
+		[],
+		["Выделить всё", _select_all],
+		["Выделить ту же модель", _select_same],
+		["Снять выделение", _select.bind(-1)],
+		[],
+		["Копировать код выбранного", _copy_code],
+		["Вставить код из буфера", _paste_code],
+	])
+	_menu(top, "Добавить", [
+		["Объект игры...", _open_browser],
+		["GLB-модель...", func(): _ask_file(false, ["*.glb"], _add_glb)],
+	])
+	_menu(top, "Объект", [
+		["Копия", _copy_selected],
+		["Удалить", _delete],
+		["Копировать рядом...", _open_array],
+		["Приставить +X", _attach.bind(Vector3(1, 0, 0))],
+		["Приставить −X", _attach.bind(Vector3(-1, 0, 0))],
+		["Приставить +Y", _attach.bind(Vector3(0, 1, 0))],
+		["Приставить −Y", _attach.bind(Vector3(0, -1, 0))],
+		["Приставить сверху", _attach.bind(Vector3(0, 0, 1))],
+		["Заменить модель...", _open_replace],
+		[],
+		["Скрыть", _hide],
+		["Показать всё", _show_all],
+		[],
+		["Сбросить поворот", _reset_rotation],
+		["Выровнять по сетке", _align],
+		[],
+		["Текстура GLB...", _ask_texture],
+		["Убрать цвет и текстуру", _clear_look],
+	])
+	_menu(top, "Вид", [
+		["Сверху", _view.bind(0.0, -PI / 2.0)],
+		["Спереди", _view.bind(0.0, 0.0)],
+		["Сбоку", _view.bind(PI / 2.0, 0.0)],
+		["Перспектива / орто", _toggle_ortho],
+		["К выбранному", _focus],
+		["Перейти к координатам...", _open_goto],
+		[],
+		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
+		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
+		[],
+		["Кнопки крупнее", _scale_ui.bind(0.1)],
+		["Кнопки мельче", _scale_ui.bind(-0.1)],
+	])
+	var space := Control.new()
+	space.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	space.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top.add_child(space)
+	_button(top, "☰", func(): side_panel.visible = not side_panel.visible)
+	_button(top, "↶", _undo)
+	_button(top, "↷", _redo)
+
+	# середина: инструменты, вид, панель объектов
+	var middle := _box(root, HBoxContainer.new())
+	middle.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(124, 0)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	middle.add_child(scroll)
+	var tools := _box(scroll, VBoxContainer.new())
+	var group := ButtonGroup.new()
+	var titles := ["Выбор", "Двигать", "Вращать", "Размер"]
+	for i in titles.size():
+		var b := _button(tools, titles[i], _set_tool.bind(i))
+		b.custom_minimum_size = Vector2(112, 52)
+		b.toggle_mode = true
+		b.button_group = group
+		tool_buttons.append(b)
+	tool_buttons[tool_mode].button_pressed = true
+	var many := _button(tools, "Несколько", func(): pass)
+	many.toggle_mode = true
+	many.toggled.connect(func(on): multi = on)
+	_button(tools, "+ Объект", _open_browser)
+	_button(tools, "Копия", _copy_selected)
+	_button(tools, "Удалить", _delete)
+
+	var view_space := _box(middle, VBoxContainer.new())
+	view_space.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var gap := Control.new()
+	gap.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	view_space.add_child(gap)
+	quick.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	quick.alignment = FlowContainer.ALIGNMENT_CENTER
+	quick.visible = false
+	view_space.add_child(quick)
+	_button(quick, "Фокус", _focus)
+	_button(quick, "Копия", _copy_selected)
+	_button(quick, "+X", _attach.bind(Vector3(1, 0, 0)))
+	_button(quick, "−X", _attach.bind(Vector3(-1, 0, 0)))
+	_button(quick, "+Y", _attach.bind(Vector3(0, 1, 0)))
+	_button(quick, "−Y", _attach.bind(Vector3(0, -1, 0)))
+	_button(quick, "▲", _lift.bind(1.0))
+	_button(quick, "▼", _lift.bind(-1.0))
+	_button(quick, "Скрыть", _hide)
+	_button(quick, "Удалить", _delete)
+	_button(quick, "✕", _select.bind(-1))
+	_build_side_panel(middle)
+
+	# нижняя строка
+	var bottom_panel := PanelContainer.new()
+	root.add_child(bottom_panel)
+	var bottom := _box(bottom_panel, HBoxContainer.new())
+	var steps := OptionButton.new()
+	steps.focus_mode = Control.FOCUS_NONE
+	for s in ["0.1", "1", "10"]:
+		steps.add_item("шаг " + s)
+	steps.select(1)
+	steps.item_selected.connect(func(i): step = [0.1, 1.0, 10.0][i])
+	bottom.add_child(steps)
+	status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	status.text = "Файл → Папка игры, затем Файл → Открыть."
+	bottom.add_child(status)
+
+	_build_dialogs()
+	_build_popups()
+
+
+func _build_side_panel(parent: Node) -> void:
+	side_panel.custom_minimum_size = Vector2(290, 0)
+	parent.add_child(side_panel)
+	var column := _box(side_panel, VBoxContainer.new())
+	search.placeholder_text = "Поиск объекта"
+	search.text_changed.connect(func(_text): _refresh_outliner())
+	column.add_child(search)
+	outliner.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	outliner.item_selected.connect(_on_outliner)
+	column.add_child(outliner)
+	name_label.clip_text = true
+	column.add_child(name_label)
+	var table := GridContainer.new()
+	table.columns = 2
+	column.add_child(table)
+	var titles := ["Позиция X", "Позиция Y", "Позиция Z", "Поворот X", "Поворот Y", "Поворот Z", "Размер"]
+	for i in titles.size():
+		var label := Label.new()
+		label.text = titles[i]
+		table.add_child(label)
+		var spin := SpinBox.new()
+		spin.min_value = 0.01 if i == 6 else -100000.0
+		spin.max_value = 100000.0
+		spin.step = 0.001
+		spin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		spin.value_changed.connect(_on_spin.bind(i))
+		table.add_child(spin)
+		spins.append(spin)
+	color_button.text = "Цвет GLB"
+	color_button.custom_minimum_size = Vector2(0, 40)
+	color_button.popup_closed.connect(_apply_color)
+	column.add_child(color_button)
+
+
+func _build_dialogs() -> void:
+	dialog.access = FileDialog.ACCESS_FILESYSTEM
+	dialog.use_native_dialog = false
+	dialog.file_selected.connect(func(path): dialog_action.call(path))
+	dialog.dir_selected.connect(func(path): dialog_action.call(path))
+	ui.add_child(dialog)
+
+	confirm.confirmed.connect(func(): confirm_action.call())
+	ui.add_child(confirm)
+
+	browser.title = "Добавить объект"
+	browser.ok_button_text = "Добавить"
+	var column := VBoxContainer.new()
+	browser.add_child(column)
+	browser_search.placeholder_text = "ID или название модели"
+	browser_search.text_changed.connect(func(_text): _fill_browser())
+	column.add_child(browser_search)
+	browser_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	browser_list.custom_minimum_size = Vector2(0, 380)
+	browser_list.item_activated.connect(func(_i):
+		_add_from_browser()
+		browser.hide())
+	column.add_child(browser_list)
+	browser.confirmed.connect(_add_from_browser)
+	ui.add_child(browser)
+
+	array_dialog.title = "Копировать рядом"
+	array_dialog.ok_button_text = "Создать"
+	var table := GridContainer.new()
+	table.columns = 2
+	array_dialog.add_child(table)
+	var rows := [["Количество копий", 5.0], ["Сдвиг X", 5.0], ["Сдвиг Y", 0.0], ["Сдвиг Z", 0.0], ["Поворот Z на копию", 0.0]]
+	for i in rows.size():
+		var label := Label.new()
+		label.text = rows[i][0]
+		table.add_child(label)
+		var spin := SpinBox.new()
+		spin.min_value = 1.0 if i == 0 else -10000.0
+		spin.max_value = 200.0 if i == 0 else 10000.0
+		spin.step = 1.0 if i == 0 else 0.001
+		spin.value = rows[i][1]
+		table.add_child(spin)
+		array_spins.append(spin)
+	array_dialog.confirmed.connect(_make_array)
+	ui.add_child(array_dialog)
+
+	goto_dialog.title = "Координаты: x, y, z"
+	goto_input.placeholder_text = "1958.3, 1343.1, 15.4"
+	goto_input.custom_minimum_size = Vector2(420, 48)
+	goto_dialog.add_child(goto_input)
+	goto_dialog.confirmed.connect(_goto)
+	ui.add_child(goto_dialog)
+
+
+func _build_popups() -> void:
+	var items := [
+		["Добавить объект сюда", _open_browser],
+		["Вставить код из буфера", _paste_code],
+		["Выделить всё", _select_all],
+		["Показать скрытые", _show_all],
+	]
+	for i in items.size():
+		context.add_item(items[i][0], i)
+	context.id_pressed.connect(func(id): items[id][1].call())
+	ui.add_child(context)
+
+	start_screen.title = "Myrza Build"
+	start_screen.ok_button_text = "Закрыть"
+	var column := VBoxContainer.new()
+	start_screen.add_child(column)
+	_start_button(column, "Открыть карту", func(): _ask_file(false, ["*.pwn,*.map,*.inc,*.txt", "*.json"], _open_file))
+	_start_button(column, "Новая карта", _new_map)
+	_start_button(column, "Продолжить (автосохранение)", _restore)
+	_start_button(column, "Выбрать папку игры", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _load_game))
+	ui.add_child(start_screen)
+
+
+func _start_button(parent: Node, title: String, action: Callable) -> void:
+	var b := _button(parent, title, func():
+		start_screen.hide()
+		action.call_deferred())
+	b.custom_minimum_size = Vector2(420, 64)
+
+
+func _scale_ui(delta: float) -> void:
+	ui_scale = clampf(ui_scale + delta, 0.8, 1.3)
+	get_window().content_scale_factor = ui_scale
+	_set_config("ui_scale", ui_scale)
+
+
+func _lift(direction: float) -> void:
+	if selected < 0:
+		return
+	_remember()
+	_transform_picked(_snapshot(), Vector3(0, 0, direction * step), -1, 0.0)
+	_changed()
+
+
+func _show_dialog(mode: int, filters: Array, action: Callable) -> void:
+	touches.clear()
+	dialog_action = action
+	dialog.file_mode = mode
+	dialog.filters = PackedStringArray(filters)
+	if OS.get_name() == "Android" and not dialog.current_dir.begins_with("/storage"):
+		dialog.current_dir = "/storage/emulated/0"
+	dialog.popup_centered_ratio(0.9)
+
+
+func _ask_file(save: bool, filters: Array, action: Callable) -> void:
+	_show_dialog(FileDialog.FILE_MODE_SAVE_FILE if save else FileDialog.FILE_MODE_OPEN_FILE, filters, action)
+
+
+func _unless_dirty(question: String, action: Callable) -> void:
+	if not dirty:
+		action.call()
+		return
+	touches.clear()
+	confirm_action = action
+	confirm.dialog_text = "Есть несохранённые изменения. " + question
+	confirm.popup_centered()
+
+
+func _say(message: String) -> void:
+	status.text = message
+
+
+func _open_browser() -> void:
+	browser_replace = false
+	_show_browser("Добавить объект", "Добавить")
+
+
+func _open_replace() -> void:
+	if selected < 0:
+		_say("Сначала выберите объект")
+		return
+	browser_replace = true
+	_show_browser("Заменить модель", "Заменить")
+
+
+func _show_browser(title: String, ok: String) -> void:
+	touches.clear()
+	browser.title = title
+	browser.ok_button_text = ok
+	_fill_browser()
+	browser.popup_centered(Vector2i(640, 560))
+
+
+func _fill_browser() -> void:
+	browser_list.clear()
+	var query := browser_search.text.strip_edges().to_lower()
+	var ids := assets.defs.keys()
+	ids.sort()
+	if query == "":
+		# сначала недавние
+		var first: Array = recent.duplicate()
+		for id in ids:
+			if not first.has(id):
+				first.append(id)
+		ids = first
+	for id in ids:
+		var model_name: String = assets.defs[id][0] if assets.defs.has(id) else ""
+		if query == "" or str(id).begins_with(query) or model_name.contains(query):
+			var row := browser_list.add_item("%d   %s" % [id, model_name])
+			browser_list.set_item_metadata(row, id)
+			if browser_list.item_count >= 300:
+				break
+
+
+func _add_from_browser() -> void:
+	var id := -1
+	var rows := browser_list.get_selected_items()
+	if not rows.is_empty():
+		id = browser_list.get_item_metadata(rows[0])
+	elif browser_search.text.strip_edges().is_valid_int():
+		id = browser_search.text.strip_edges().to_int()
+	if id < 0:
+		_say("Выберите модель или введите её ID")
+		return
+	recent.erase(id)
+	recent.push_front(id)
+	if recent.size() > 20:
+		recent.pop_back()
+	_set_config("recent", recent)
+	if browser_replace:
+		_remember()
+		for i in picked:
+			if objects[i].model >= 0:
+				objects[i].model = id
+				nodes[i].queue_free()
+				nodes[i] = _make_node(objects[i])
+		_refresh_outliner()
+		_refresh_selection()
+	else:
+		_append({"model": id, "pos": _to_gta(target), "rot": Vector3.ZERO, "src": -1})
+
+
+func _title(o: Dictionary) -> String:
+	if o.model < 0:
+		return o.glb.get_file()
+	if assets.defs.has(o.model):
+		return "%d %s" % [o.model, assets.defs[o.model][0]]
+	return "модель %d" % o.model
+
+
+func _refresh_outliner() -> void:
+	outliner.clear()
+	var query := search.text.strip_edges().to_lower()
+	for i in objects.size():
+		var title := _title(objects[i])
+		if query == "" or title.to_lower().contains(query):
+			var row := outliner.add_item(title)
+			outliner.set_item_metadata(row, i)
+			if picked.has(i):
+				outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45))
+
+
+func _on_outliner(row: int) -> void:
+	var index: int = outliner.get_item_metadata(row)
+	if multi:
+		_toggle(index)
+	else:
+		_select(index)
+		_focus()
+
+
+func _update_properties() -> void:
+	var has := selected >= 0
+	quick.visible = has
+	for spin in spins:
+		spin.editable = has
+	color_button.disabled = not (has and objects[selected].model < 0)
+	if not has:
+		name_label.text = "Ничего не выбрано"
+		return
+	var o: Dictionary = objects[selected]
+	name_label.text = _title(o) if picked.size() < 2 else "Выбрано: %d" % picked.size()
+	var p: Vector3 = o.pos
+	var r: Vector3 = o.rot
+	var values := [p.x, p.y, p.z, r.x, r.y, r.z, o.get("scale", 1.0)]
+	for i in spins.size():
+		spins[i].set_value_no_signal(values[i])
+	spins[6].editable = o.model < 0
+	color_button.color = Color.html(o.get("color", "ffffff"))
+
+
+func _on_spin(value: float, index: int) -> void:
+	if selected < 0:
+		return
+	_remember()
+	var active: Dictionary = objects[selected]
+	if index < 3:
+		var move := Vector3.ZERO
+		move[index] = value - active.pos[index]
+		_transform_picked(_snapshot(), move, -1, 0.0)
+	elif index < 6:
+		_transform_picked(_snapshot(), Vector3.ZERO, index - 3, value - active.rot[index - 3])
+	else:
+		active["scale"] = value
+	_changed()
+
+
+func _snapshot() -> Dictionary:
+	var out := {}
+	for i in picked:
+		out[i] = objects[i].duplicate(true)
+	return out
+
+
+## Сдвиг и поворот всей группы. Поворот по Z вращает группу вокруг активного объекта.
+func _transform_picked(starts: Dictionary, move: Vector3, axis: int, degrees: float) -> void:
+	var pivot: Vector3 = starts[selected].pos
+	for i in starts:
+		var pos: Vector3 = starts[i].pos
+		var rot: Vector3 = starts[i].rot
+		if axis == 2:
+			pos = pivot + (pos - pivot).rotated(Vector3(0, 0, 1), deg_to_rad(degrees))
+		if axis >= 0:
+			rot[axis] = wrapf(rot[axis] + degrees, -180.0, 180.0)
+		objects[i].pos = pos + move
+		objects[i].rot = rot
+
+
+# ---------- узлы ----------
+
+static func _basis(rot: Vector3) -> Basis:
+	return Basis.from_euler(Vector3(deg_to_rad(rot.x), deg_to_rad(rot.z), deg_to_rad(-rot.y)), EULER_ORDER_YXZ)
+
+
+static func _to_godot(p: Vector3) -> Vector3:
+	return Vector3(p.x, p.z, -p.y)
+
+
+static func _to_gta(p: Vector3) -> Vector3:
+	return Vector3(p.x, -p.z, p.y)
+
+
+func _load_glb(path: String) -> Node3D:
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	if doc.append_from_file(path, state) != OK:
+		return null
+	return doc.generate_scene(state) as Node3D
+
+
+func _make_node(o: Dictionary) -> Node3D:
+	var holder := Node3D.new()
+	if o.model < 0:
+		var scene := _load_glb(o.glb)
+		if scene:
+			holder.add_child(scene)
+			_apply_look(holder, o)
+	else:
+		var mesh := assets.get_mesh(o.model)
+		if mesh:
+			var mi := MeshInstance3D.new()
+			mi.mesh = mesh
+			holder.add_child(mi)
+	holder.visible = not o.get("hidden", false)
+	if holder.get_child_count() == 0:
+		var box := MeshInstance3D.new()
+		box.mesh = BoxMesh.new()
+		box.set_meta("placeholder", true)
+		holder.add_child(box)
+		var label := Label3D.new()
+		label.text = str(o.model)
+		label.position.y = 1.0
+		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		holder.add_child(label)
+	add_child(holder)
+	_place(holder, o)
+	return holder
+
+
+func _place(node: Node3D, o: Dictionary) -> void:
+	var size: float = o.get("scale", 1.0)
+	node.transform = Transform3D(_basis(o.rot).scaled_local(Vector3.ONE * size), _to_godot(o.pos))
+
+
+func _rebuild() -> void:
+	for n in nodes:
+		n.queue_free()
+	nodes.clear()
+	for o in objects:
+		nodes.append(_make_node(o))
+	_select(mini(selected, objects.size() - 1))
+	_refresh_outliner()
+
+
+static func _meshes_of(root: Node) -> Array:
+	var out: Array = []
+	if root is MeshInstance3D and root.mesh:
+		out.append(root)
+	for c in root.get_children():
+		out.append_array(_meshes_of(c))
+	return out
+
+
+func _bounds(node: Node3D) -> AABB:
+	var box := AABB()
+	var first := true
+	var inverse := node.global_transform.affine_inverse()
+	for mi in _meshes_of(node):
+		var part: AABB = (inverse * mi.global_transform) * mi.get_aabb()
+		box = part if first else box.merge(part)
+		first = false
+	return box
+
+
+func _select(index: int) -> void:
+	selected = index
+	picked = [] if index < 0 else [index]
+	_refresh_selection()
+
+
+func _toggle(index: int) -> void:
+	if index < 0:
+		return
+	if picked.has(index):
+		picked.erase(index)
+		selected = -1 if picked.is_empty() else picked.back()
+	else:
+		picked.append(index)
+		selected = index
+	_refresh_selection()
+
+
+func _marker_transform(node: Node3D) -> Transform3D:
+	var box := _bounds(node)
+	return node.global_transform * Transform3D(Basis.from_scale(box.size.max(Vector3.ONE * 0.2) * 1.03), box.get_center())
+
+
+func _refresh_selection() -> void:
+	for child in extra_markers.get_children():
+		child.queue_free()
+	marker.visible = selected >= 0
+	if selected >= 0:
+		marker.global_transform = _marker_transform(nodes[selected])
+		for i in picked:
+			if i != selected:
+				var copy := MeshInstance3D.new()
+				copy.mesh = marker.mesh
+				copy.material_override = marker.material_override
+				extra_markers.add_child(copy)
+				copy.global_transform = _marker_transform(nodes[i])
+	outliner.deselect_all()
+	for row in outliner.item_count:
+		var index: int = outliner.get_item_metadata(row)
+		outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45) if picked.has(index) else Color(0, 0, 0, 0))
+		if index == selected:
+			outliner.select(row)
+			outliner.ensure_current_is_visible()
+	_update_gizmo()
+	_update_properties()
+
+
+func _update_gizmo() -> void:
+	gizmo.visible = selected >= 0 and tool_mode != Tool.SELECT
+	if gizmo.visible:
+		gizmo.position = nodes[selected].position
+		gizmo.scale = Vector3.ONE * distance * 0.14
+
+
+func _set_tool(value: int) -> void:
+	tool_mode = value
+	_update_gizmo()
+	if value == Tool.SCALE:
+		_say("Размер меняется только у GLB-моделей: карты SAMP/MTA его не хранят.")
+
+
+# ---------- правка ----------
+
+func _remember() -> void:
+	history.append(objects.duplicate(true))
+	if history.size() > 50:
+		history.pop_front()
+	future.clear()
+	dirty = true
+	autosave_needed = true
+
+
+func _undo() -> void:
+	if history.is_empty():
+		return
+	future.append(objects.duplicate(true))
+	objects = history.pop_back()
+	dirty = true
+	autosave_needed = true
+	_rebuild()
+
+
+func _redo() -> void:
+	if future.is_empty():
+		return
+	history.append(objects.duplicate(true))
+	objects = future.pop_back()
+	dirty = true
+	autosave_needed = true
+	_rebuild()
+
+
+func _changed() -> void:
+	for i in picked:
+		_place(nodes[i], objects[i])
+	_refresh_selection()
+
+
+func _append(o: Dictionary) -> void:
+	_remember()
+	objects.append(o)
+	nodes.append(_make_node(o))
+	selected = objects.size() - 1
+	_refresh_outliner()
+	_select(selected)
+
+
+func _add_glb(path: String) -> void:
+	_append({"model": -1, "glb": path, "pos": _to_gta(target), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
+
+
+func _copy_selected() -> void:
+	if selected < 0:
+		return
+	var copies: Array = []
+	for i in picked:
+		var o: Dictionary = objects[i].duplicate(true)
+		o.pos.x += step
+		o.src = -1
+		copies.append(o)
+	_append_many(copies)
+
+
+## Добавляет объекты и выделяет их.
+func _append_many(list: Array) -> void:
+	if list.is_empty():
+		return
+	_remember()
+	var added: Array = []
+	for o in list:
+		added.append(objects.size())
+		objects.append(o)
+		nodes.append(_make_node(o))
+	picked = added
+	selected = added.back()
+	_refresh_outliner()
+	_refresh_selection()
+
+
+func _delete() -> void:
+	if selected < 0:
+		return
+	_remember()
+	var order: Array = picked.duplicate()
+	order.sort()
+	order.reverse()
+	for i in order:
+		objects.remove_at(i)
+		nodes[i].queue_free()
+		nodes.remove_at(i)
+	picked = []
+	selected = -1
+	_refresh_outliner()
+	_refresh_selection()
+	_say("Удалено: %d. Вернуть: ↶" % order.size())
+
+
+func _reset_rotation() -> void:
+	if selected < 0:
+		return
+	_remember()
+	for i in picked:
+		objects[i].rot = Vector3.ZERO
+	_changed()
+
+
+func _align() -> void:
+	if selected < 0:
+		return
+	_remember()
+	for i in picked:
+		var p: Vector3 = objects[i].pos
+		objects[i].pos = p.snapped(Vector3.ONE * step)
+	_changed()
+
+
+func _toggle_snap() -> void:
+	snap = not snap
+	_say("Привязка к шагу: " + ("включена" if snap else "выключена"))
+
+
+# ---------- строительство ----------
+
+func _open_array() -> void:
+	if selected < 0:
+		_say("Сначала выберите объект")
+		return
+	touches.clear()
+	array_dialog.popup_centered()
+
+
+func _make_array() -> void:
+	if selected < 0:
+		return
+	var count := int(array_spins[0].value)
+	var offset := Vector3(array_spins[1].value, array_spins[2].value, array_spins[3].value)
+	var turn: float = array_spins[4].value
+	var pivot: Vector3 = objects[selected].pos
+	var walked := Vector3.ZERO
+	var list: Array = []
+	for n in range(1, count + 1):
+		walked += offset.rotated(Vector3(0, 0, 1), deg_to_rad(turn * (n - 1)))
+		for i in picked:
+			var o: Dictionary = objects[i].duplicate(true)
+			var from: Vector3 = o.pos
+			o.pos = pivot + walked + (from - pivot).rotated(Vector3(0, 0, 1), deg_to_rad(turn * n))
+			o.rot.z = wrapf(o.rot.z + turn * n, -180.0, 180.0)
+			o.src = -1
+			list.append(o)
+	_append_many(list)
+
+
+## Копия вплотную к активному объекту вдоль его собственной оси.
+func _attach(direction: Vector3) -> void:
+	if selected < 0:
+		_say("Сначала выберите объект")
+		return
+	var o: Dictionary = objects[selected].duplicate(true)
+	var size := _bounds(nodes[selected]).size * float(o.get("scale", 1.0))
+	var offset := direction * Vector3(size.x, size.z, size.y)
+	var r: Vector3 = o.rot
+	offset = offset.rotated(Vector3(0, 1, 0), deg_to_rad(r.y))
+	offset = offset.rotated(Vector3(1, 0, 0), deg_to_rad(r.x))
+	offset = offset.rotated(Vector3(0, 0, 1), deg_to_rad(r.z))
+	o.pos += offset
+	o.src = -1
+	_append_many([o])
+
+
+func _select_all() -> void:
+	picked = []
+	for i in objects.size():
+		if nodes[i].visible:
+			picked.append(i)
+	selected = -1 if picked.is_empty() else picked.back()
+	_refresh_selection()
+
+
+func _select_same() -> void:
+	if selected < 0:
+		return
+	var model: int = objects[selected].model
+	var path: String = objects[selected].get("glb", "")
+	for i in objects.size():
+		if i != selected and nodes[i].visible and objects[i].model == model and objects[i].get("glb", "") == path and not picked.has(i):
+			picked.append(i)
+	_refresh_selection()
+
+
+func _hide() -> void:
+	if selected < 0:
+		return
+	_remember()
+	for i in picked:
+		objects[i]["hidden"] = true
+		nodes[i].visible = false
+	_select(-1)
+
+
+func _show_all() -> void:
+	_remember()
+	for i in objects.size():
+		objects[i].erase("hidden")
+		nodes[i].visible = true
+
+
+func _copy_code() -> void:
+	var lines := PackedStringArray()
+	for i in picked:
+		if objects[i].model >= 0:
+			lines.append(MapIO.pwn_line(objects[i], dynamic))
+	DisplayServer.clipboard_set("\n".join(lines))
+	_say("Скопировано строк: %d" % lines.size())
+
+
+func _paste_code() -> void:
+	var content := DisplayServer.clipboard_get()
+	var parser := MapIO.new()
+	var list: Array = parser.load_text(content, "map" if content.contains("<object") else "pwn")
+	for o in list:
+		o.src = -1
+	if list.is_empty():
+		_say("В буфере нет строк CreateObject или <object>")
+		return
+	_append_many(list)
+	_focus()
+	_say("Вставлено объектов: %d" % list.size())
+
+
+func _open_goto() -> void:
+	touches.clear()
+	goto_dialog.popup_centered()
+
+
+func _goto() -> void:
+	var parts := goto_input.text.replace(",", " ").split(" ", false)
+	if parts.size() < 3:
+		_say("Нужны три числа: x, y, z")
+		return
+	target = _to_godot(Vector3(parts[0].to_float(), parts[1].to_float(), parts[2].to_float()))
+	_update_camera()
+
+
+func _statistics() -> void:
+	var models := {}
+	var glb := 0
+	var hidden := 0
+	for o in objects:
+		if o.model < 0:
+			glb += 1
+		else:
+			models[o.model] = true
+		if o.get("hidden", false):
+			hidden += 1
+	var game := objects.size() - glb
+	var text := "Объектов: %d, разных моделей: %d, GLB: %d, скрыто: %d" % [game, models.size(), glb, hidden]
+	if game > 1000 and not dynamic:
+		text += "\nБольше 1000 объектов: для SA-MP нужен CreateDynamicObject (streamer)."
+	_say(text)
+
+
+func _set_config(key: String, value: Variant) -> void:
+	var config := ConfigFile.new()
+	config.load(SETTINGS)
+	config.set_value("main", key, value)
+	config.save(SETTINGS)
+
+
+func _toggle_dynamic() -> void:
+	dynamic = not dynamic
+	map.dynamic = dynamic
+	_set_config("dynamic", dynamic)
+	_say("Новые строки: " + ("CreateDynamicObject" if dynamic else "CreateObject"))
+
+
+# ---------- изменение GLB-моделей ----------
+
+func _is_glb() -> bool:
+	if selected >= 0 and objects[selected].model < 0:
+		return true
+	_say("Эта команда работает только с выбранной GLB-моделью")
+	return false
+
+
+## Накладывает цвет и текстуру на копии мешей, чтобы не менять другие объекты.
+func _apply_look(holder: Node3D, o: Dictionary) -> void:
+	if not o.has("color") and not o.has("texture"):
+		return
+	var texture: ImageTexture = null
+	if o.has("texture"):
+		var img := Image.load_from_file(o.texture)
+		if img:
+			img.generate_mipmaps()
+			texture = ImageTexture.create_from_image(img)
+	for mi in _meshes_of(holder):
+		var mesh: Mesh = mi.mesh.duplicate()
+		for i in mesh.get_surface_count():
+			var old: Material = mesh.surface_get_material(i)
+			var m: StandardMaterial3D = old.duplicate() if old is StandardMaterial3D else StandardMaterial3D.new()
+			if o.has("color"):
+				m.albedo_color = Color.html(o.color)
+			if texture:
+				m.albedo_texture = texture
+			mesh.surface_set_material(i, m)
+		mi.mesh = mesh
+
+
+func _refresh_selected() -> void:
+	nodes[selected].queue_free()
+	nodes[selected] = _make_node(objects[selected])
+	_refresh_selection()
+
+
+func _apply_color() -> void:
+	if selected < 0 or objects[selected].model >= 0:
+		return
+	var value := color_button.color.to_html(false)
+	if value == objects[selected].get("color", "ffffff"):
+		return
+	_remember()
+	objects[selected]["color"] = value
+	_refresh_selected()
+
+
+func _ask_texture() -> void:
+	if _is_glb():
+		_ask_file(false, ["*.png,*.jpg,*.jpeg"], _set_texture)
+
+
+func _set_texture(path: String) -> void:
+	if not _is_glb():
+		return
+	_remember()
+	objects[selected]["texture"] = path
+	_refresh_selected()
+
+
+func _clear_look() -> void:
+	if not _is_glb():
+		return
+	_remember()
+	objects[selected].erase("color")
+	objects[selected].erase("texture")
+	_refresh_selected()
+
+
+# ---------- файлы ----------
+
+func _load_game(path: String) -> void:
+	_say("Читаю файлы игры...")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var report := assets.scan(path)
+	if not assets.defs.is_empty():
+		_set_config("game", path)
+	_rebuild()
+	_say(report)
+
+
+func _reset_document() -> void:
+	history.clear()
+	future.clear()
+	dirty = false
+	autosave_needed = false
+	selected = -1
+	_rebuild()
+
+
+func _new_map() -> void:
+	map = MapIO.new()
+	objects = []
+	current_path = ""
+	_reset_document()
+	_say("Новая карта")
+
+
+func _open_file(path: String) -> void:
+	var content := FileAccess.get_file_as_string(path)
+	if content == "":
+		_say("Не удалось прочитать файл (нужна кодировка UTF-8 и доступ к файлам)")
+		return
+	_say("Загружаю...")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	if path.get_extension().to_lower() == "json":
+		if not _load_scene(content):
+			_say("Это не файл сцены редактора")
+			return
+	else:
+		map = MapIO.new()
+		objects = map.load_text(content, path.get_extension().to_lower())
+	current_path = path
+	_reset_document()
+	if not objects.is_empty():
+		target = _to_godot(objects[0].pos)
+		_update_camera()
+	_say("Объектов: %d" % objects.size())
+
+
+func _restore() -> void:
+	var content := FileAccess.get_file_as_string(AUTOSAVE)
+	if content == "" or not _load_scene(content):
+		_say("Автосохранения нет")
+		return
+	current_path = ""
+	_reset_document()
+	dirty = true
+	_say("Восстановлено объектов: %d" % objects.size())
+
+
+func _scene_json() -> String:
+	var list: Array = []
+	for o in objects:
+		var c: Dictionary = o.duplicate()
+		c.pos = [o.pos.x, o.pos.y, o.pos.z]
+		c.rot = [o.rot.x, o.rot.y, o.rot.z]
+		list.append(c)
+	return JSON.stringify({"kind": map.kind, "text": map.text, "objects": list}, "\t")
+
+
+func _autosave() -> void:
+	if not autosave_needed:
+		return
+	var f := FileAccess.open(AUTOSAVE, FileAccess.WRITE)
+	if f:
+		f.store_string(_scene_json())
+		autosave_needed = false
+
+
+func _load_scene(content: String) -> bool:
+	var data = JSON.parse_string(content)
+	if not (data is Dictionary) or not data.has("objects"):
+		return false
+	map = MapIO.new()
+	map.kind = data.kind
+	map.text = data.text
+	objects = []
+	for c in data.objects:
+		c.model = int(c.model)
+		c.src = int(c.src)
+		c.pos = Vector3(c.pos[0], c.pos[1], c.pos[2])
+		c.rot = Vector3(c.rot[0], c.rot[1], c.rot[2])
+		objects.append(c)
+	return true
+
+
+func _write(path: String, content: String) -> bool:
+	# Перед перезаписью оставляем копию прежнего файла.
+	if FileAccess.file_exists(path):
+		DirAccess.copy_absolute(path, path + ".bak")
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_say("Ошибка записи: %s" % error_string(FileAccess.get_open_error()))
+		return false
+	f.store_string(content)
+	_say("Сохранено: " + path)
+	return true
+
+
+func _save() -> void:
+	var extension := current_path.get_extension().to_lower()
+	if extension == "json":
+		_save_scene(current_path)
+	elif extension == "pwn" or extension == "map":
+		_save_map(current_path, extension)
+	else:
+		_ask_file(true, ["*.pwn", "*.map", "*.json"], _save_as)
+
+
+func _save_as(path: String) -> void:
+	current_path = path
+	if path.get_extension().to_lower() in ["pwn", "map", "json"]:
+		_save()
+	else:
+		current_path = ""
+		_say("Имя должно заканчиваться на .pwn, .map или .json")
+
+
+func _save_scene(path: String) -> void:
+	if _write(path, _scene_json()):
+		current_path = path
+		dirty = false
+
+
+## Ссылки src относятся к исходному тексту, поэтому он остаётся прежним и после сохранения.
+func _save_map(path: String, kind: String) -> void:
+	var game: Array = objects.filter(func(o): return o.model >= 0)
+	map.dynamic = dynamic
+	if not _write(path, map.save_text(game, kind)):
+		return
+	current_path = path
+	if game.size() < objects.size():
+		status.text += "\nGLB-объекты в PWN/MAP не записаны: сохраните ещё и сцену."
+	else:
+		dirty = false
+
+
+func _write_glb(root: Node3D, path: String) -> void:
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	add_child(root)
+	var error := doc.append_from_scene(root, state)
+	if error == OK:
+		error = doc.write_to_filesystem(state, path)
+	root.queue_free()
+	_say("Сохранено: " + path if error == OK else "Ошибка GLB: " + error_string(error))
+
+
+## Копирует только меши (без подписей и заглушек) в новый узел.
+func _clean_copy(source: Node3D, place: Transform3D) -> Node3D:
+	var out := Node3D.new()
+	var inverse := source.global_transform.affine_inverse()
+	for mi in _meshes_of(source):
+		if mi.has_meta("placeholder"):
+			continue
+		var copy := MeshInstance3D.new()
+		copy.mesh = mi.mesh
+		copy.transform = place * inverse * mi.global_transform
+		out.add_child(copy)
+	return out
+
+
+func _export_map(path: String) -> void:
+	var root := Node3D.new()
+	var missing := 0
+	for i in nodes.size():
+		var part := _clean_copy(nodes[i], nodes[i].global_transform)
+		if part.get_child_count() == 0:
+			missing += 1
+		root.add_child(part)
+	_write_glb(root, path)
+	if missing > 0:
+		status.text += "\nБез модели (не попали в GLB): %d" % missing
+
+
+func _export_model(path: String) -> void:
+	if selected < 0:
+		_say("Сначала выберите объект")
+		return
+	var size: float = objects[selected].get("scale", 1.0)
+	_write_glb(_clean_copy(nodes[selected], Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO)), path)
+
+
+# ---------- камера ----------
+
+func _update_camera() -> void:
+	var rotation_basis := Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ)
+	camera.transform = Transform3D(rotation_basis, target + rotation_basis.z * distance)
+	camera.size = distance * 0.9
+	grid.position = target.snapped(Vector3(10, 1, 10))
+	_update_gizmo()
+
+
+func _view(new_yaw: float, new_pitch: float) -> void:
+	yaw = new_yaw
+	pitch = new_pitch
+	_update_camera()
+
+
+func _toggle_ortho() -> void:
+	if camera.projection == Camera3D.PROJECTION_PERSPECTIVE:
+		camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	else:
+		camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+	_update_camera()
+
+
+func _focus() -> void:
+	if selected < 0:
+		return
+	var node: Node3D = nodes[selected]
+	var box := _bounds(node)
+	target = node.global_transform * box.get_center()
+	distance = clampf(box.size.length() * 2.0, 8.0, 500.0)
+	_update_camera()
+
+
+# ---------- касания ----------
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			if touches.is_empty():
+				moved = 0.0
+				fingers_max = 0
+				long_fired = false
+				press_timer.start()
+				_begin_drag(event.position)
+			touches[event.index] = event.position
+			fingers_max = maxi(fingers_max, touches.size())
+			if fingers_max > 1:
+				press_timer.stop()
+		elif touches.has(event.index):
+			touches.erase(event.index)
+			if touches.is_empty():
+				press_timer.stop()
+				if long_fired:
+					return
+				if fingers_max == 1 and moved < 12.0:
+					_tap(event.position)
+				elif drag_saved:
+					_refresh_outliner()
+	elif event is InputEventScreenDrag and touches.has(event.index):
+		moved += event.relative.length()
+		if moved >= 12.0:
+			press_timer.stop()
+		if touches.size() == 1:
+			if fingers_max > 1 or drag_kind == "camera":
+				yaw -= event.relative.x * 0.006
+				pitch = clampf(pitch - event.relative.y * 0.006, -1.55, 1.55)
+				_update_camera()
+			elif moved >= 8.0:
+				_drag(event.position)
+		elif touches.size() == 2:
+			var other := Vector2.ZERO
+			for k in touches:
+				if k != event.index:
+					other = touches[k]
+			var before: float = touches[event.index].distance_to(other)
+			var after: float = event.position.distance_to(other)
+			if after > 1.0:
+				distance = clampf(distance * before / after, 2.0, 2000.0)
+			var shift: Vector2 = event.relative * 0.5 * distance * 0.0015
+			target += -camera.global_transform.basis.x * shift.x + camera.global_transform.basis.y * shift.y
+			_update_camera()
+		touches[event.index] = event.position
+
+
+## Решает, что будет двигать палец: стрелку, сам объект или камеру.
+func _begin_drag(screen: Vector2) -> void:
+	drag_kind = "camera"
+	drag_saved = false
+	drag_origin = screen
+	if selected < 0 or tool_mode == Tool.SELECT:
+		return
+	var center: Vector3 = nodes[selected].position
+	drag_axis = _handle_at(screen)
+	if drag_axis >= 0:
+		drag_kind = "axis"
+		drag_screen = camera.unproject_position(center + AXES[drag_axis]) - camera.unproject_position(center)
+	elif tool_mode == Tool.MOVE and _hit(selected, screen) >= 0.0:
+		drag_kind = "plane"
+	else:
+		return
+	drag_start = objects[selected].duplicate(true)
+	drag_starts = _snapshot()
+
+
+func _handle_at(screen: Vector2) -> int:
+	var center := gizmo.position
+	if camera.is_position_behind(center):
+		return -1
+	var a := camera.unproject_position(center)
+	var best := -1
+	var best_distance := 36.0
+	for axis in 3:
+		var b := camera.unproject_position(center + AXES[axis] * gizmo.scale.x)
+		var d := Geometry2D.get_closest_point_to_segment(screen, a.lerp(b, 0.35), b).distance_to(screen)
+		if d < best_distance:
+			best_distance = d
+			best = axis
+	return best
+
+
+func _drag(screen: Vector2) -> void:
+	if selected < 0 or (tool_mode == Tool.SCALE and objects[selected].model >= 0):
+		return
+	var total := screen - drag_origin
+	var pos: Vector3 = drag_start.pos
+	var rot: Vector3 = drag_start.rot
+	var size: float = drag_start.get("scale", 1.0)
+	if drag_kind == "plane":
+		var plane := Plane(Vector3.UP, _to_godot(pos).y)
+		var a = plane.intersects_ray(camera.project_ray_origin(drag_origin), camera.project_ray_normal(drag_origin))
+		var b = plane.intersects_ray(camera.project_ray_origin(screen), camera.project_ray_normal(screen))
+		if a == null or b == null:
+			return
+		var delta := _to_gta(b - a)
+		if snap:
+			delta = delta.snapped(Vector3.ONE * step)
+		pos += delta
+	elif tool_mode == Tool.MOVE:
+		if drag_screen.length_squared() < 4.0:
+			return
+		var amount := total.dot(drag_screen) / drag_screen.length_squared()
+		pos[drag_axis] += snappedf(amount, step) if snap else amount
+	elif tool_mode == Tool.ROTATE:
+		var degrees := total.x * 0.5
+		if snap:
+			degrees = snappedf(degrees, {0.1: 1.0, 1.0: 15.0, 10.0: 90.0}[step])
+		rot[drag_axis] = wrapf(rot[drag_axis] + degrees, -180.0, 180.0)
+	else:
+		size = maxf(0.01, size * (1.0 + total.x * 0.005))
+	if not drag_saved:
+		_remember()
+		drag_saved = true
+	if tool_mode == Tool.SCALE:
+		var factor := size / float(drag_start.get("scale", 1.0))
+		for i in drag_starts:
+			if objects[i].model < 0:
+				objects[i]["scale"] = float(drag_starts[i].get("scale", 1.0)) * factor
+	else:
+		var turn := wrapf(rot[drag_axis] - drag_start.rot[drag_axis], -180.0, 180.0) if tool_mode == Tool.ROTATE and drag_kind == "axis" else 0.0
+		var axis := drag_axis if tool_mode == Tool.ROTATE and drag_kind == "axis" else -1
+		_transform_picked(drag_starts, pos - drag_start.pos, axis, turn)
+	_changed()
+
+
+## Расстояние до объекта под пальцем или -1.
+func _hit(index: int, screen: Vector2) -> float:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var node: Node3D = nodes[index]
+	if not node.visible:
+		return -1.0
+	var inverse := node.global_transform.affine_inverse()
+	var hit = _bounds(node).grow(0.05).intersects_ray(inverse * origin, inverse.basis * direction)
+	if hit == null:
+		return -1.0
+	return origin.distance_to(node.global_transform * hit)
+
+
+func _object_at(screen: Vector2) -> int:
+	var best := -1
+	var best_distance := INF
+	for i in nodes.size():
+		var d := _hit(i, screen)
+		if d >= 0.0 and d < best_distance:
+			best_distance = d
+			best = i
+	return best
+
+
+func _tap(screen: Vector2) -> void:
+	var now := Time.get_ticks_msec()
+	var double := now - last_tap < 350 and screen.distance_to(last_tap_pos) < 30.0
+	last_tap = now
+	last_tap_pos = screen
+	var index := _object_at(screen)
+	if multi:
+		_toggle(index)
+		return
+	_select(index)
+	if double:
+		_focus()
+
+
+## Долгое нажатие: по объекту - добавить в выделение, по пустому месту - меню.
+func _on_long_press() -> void:
+	if touches.size() != 1 or fingers_max != 1 or moved >= 12.0:
+		return
+	long_fired = true
+	drag_kind = "camera"
+	var screen: Vector2 = touches.values()[0]
+	Input.vibrate_handheld(40)
+	var index := _object_at(screen)
+	if index >= 0:
+		_toggle(index)
+		return
+	touches.clear()
+	var plane := Plane(Vector3.UP, target.y)
+	var point = plane.intersects_ray(camera.project_ray_origin(screen), camera.project_ray_normal(screen))
+	if point != null and camera.global_position.distance_to(point) < distance * 4.0:
+		target = point
+		_update_camera()
+	context.popup(Rect2i(Vector2i(screen), Vector2i.ZERO))
