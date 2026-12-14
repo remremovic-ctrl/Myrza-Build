@@ -18,6 +18,35 @@ func scan(folder: String) -> String:
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
 
+## Добавляет файлы к уже прочитанным (например из ZIP).
+func merge(folder: String) -> void:
+	_meshes.clear()
+	_textures.clear()
+	_scan_dir(folder, 0)
+
+
+## Отдельный .dff; текстуры берутся из .txd с тем же именем или из единственного .txd рядом.
+func mesh_from_file(path: String) -> ArrayMesh:
+	var data := FileAccess.get_file_as_bytes(path)
+	if data.is_empty():
+		return null
+	var key := path.get_basename().to_lower()
+	var folder := path.get_base_dir()
+	var found := ""
+	var all: Array = []
+	for file in DirAccess.get_files_at(folder):
+		if file.get_extension().to_lower() == "txd":
+			all.append(file)
+			if file.get_basename().to_lower() == path.get_file().get_basename().to_lower():
+				found = file
+	if found == "" and all.size() == 1:
+		found = all[0]
+	_textures.erase(key)
+	if found != "":
+		files[key + ".txd"] = [folder.path_join(found), 0, -1]
+	return _read_dff(data, key)
+
+
 func _scan_dir(path: String, depth: int) -> void:
 	var dir := DirAccess.open(path)
 	if dir == null or depth > 5:

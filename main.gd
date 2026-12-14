@@ -8,6 +8,7 @@ enum Tool { SELECT, MOVE, ROTATE, SCALE }
 
 const SETTINGS := "user://settings.cfg"
 const AUTOSAVE := "user://autosave.json"
+const OPEN_FILTER := "*.zip,*.pwn,*.map,*.inc,*.txt,*.json,*.glb,*.dff"
 ## Оси GTA (X, Y, Z) в координатах Godot.
 const AXES: Array[Vector3] = [Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)]
 const AXIS_COLORS: Array[Color] = [Color(0.95, 0.25, 0.3), Color(0.45, 0.85, 0.2), Color(0.25, 0.55, 1.0)]
@@ -237,7 +238,7 @@ func _build_ui() -> void:
 	var top := _box(top_panel, HBoxContainer.new())
 	_menu(top, "Файл", [
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
-		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, ["*.pwn,*.map,*.inc,*.txt", "*.json"], _open_file))],
+		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
 		["Сохранить", _save],
 		["Сохранить как PWN...", func(): _ask_file(true, ["*.pwn"], _save_map.bind("pwn"))],
 		["Сохранить как MAP...", func(): _ask_file(true, ["*.map"], _save_map.bind("map"))],
@@ -267,6 +268,7 @@ func _build_ui() -> void:
 	_menu(top, "Добавить", [
 		["Объект игры...", _open_browser],
 		["GLB-модель...", func(): _ask_file(false, ["*.glb"], _add_glb)],
+		["Из ZIP или DFF...", func(): _ask_file(false, ["*.zip,*.dff,*.glb"], _open_file)],
 	])
 	_menu(top, "Объект", [
 		["Копия", _copy_selected],
@@ -481,7 +483,7 @@ func _build_popups() -> void:
 	start_screen.ok_button_text = "Закрыть"
 	var column := VBoxContainer.new()
 	start_screen.add_child(column)
-	_start_button(column, "Открыть карту", func(): _ask_file(false, ["*.pwn,*.map,*.inc,*.txt", "*.json"], _open_file))
+	_start_button(column, "Открыть карту", func(): _ask_file(false, [OPEN_FILTER], _open_file))
 	_start_button(column, "Новая карта", _new_map)
 	_start_button(column, "Продолжить (автосохранение)", _restore)
 	_start_button(column, "Выбрать папку игры", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _load_game))
@@ -718,9 +720,17 @@ func _load_glb(path: String) -> Node3D:
 func _make_node(o: Dictionary) -> Node3D:
 	var holder := Node3D.new()
 	if o.model < 0:
-		var scene := _load_glb(o.glb)
-		if scene:
-			holder.add_child(scene)
+		if o.glb.get_extension().to_lower() == "dff":
+			var custom := assets.mesh_from_file(o.glb)
+			if custom:
+				var part := MeshInstance3D.new()
+				part.mesh = custom
+				holder.add_child(part)
+		else:
+			var scene := _load_glb(o.glb)
+			if scene:
+				holder.add_child(scene)
+		if holder.get_child_count() > 0:
 			_apply_look(holder, o)
 	else:
 		var mesh := assets.get_mesh(o.model)
@@ -1216,6 +1226,17 @@ func _new_map() -> void:
 
 
 func _open_file(path: String) -> void:
+	var kind := path.get_extension().to_lower()
+	if kind == "zip":
+		_import_zip(path)
+		return
+	if kind == "glb" or kind == "dff":
+		_add_glb(path)
+		_focus()
+		return
+	if kind == "rar" or kind == "7z":
+		_say("RAR и 7z не поддерживаются: перепакуйте в ZIP")
+		return
 	var content := FileAccess.get_file_as_string(path)
 	if content == "":
 		_say("Не удалось прочитать файл (нужна кодировка UTF-8 и доступ к файлам)")
@@ -1236,6 +1257,61 @@ func _open_file(path: String) -> void:
 		target = _to_godot(objects[0].pos)
 		_update_camera()
 	_say("Объектов: %d" % objects.size())
+
+
+## Распаковывает архив в память приложения и загружает из него карту или модели.
+func _import_zip(path: String) -> void:
+	_say("Распаковываю " + path.get_file() + "...")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var zip := ZIPReader.new()
+	if zip.open(path) != OK:
+		_say("Не удалось открыть ZIP: он повреждён или нет доступа")
+		return
+	var folder := "user://imports/" + path.get_file().get_basename().validate_filename()
+	var maps: Array = []
+	var models: Array = []
+	var others := PackedStringArray()
+	var has_game := false
+	for entry in zip.get_files():
+		if entry.ends_with("/") or entry.contains("..") or entry.is_absolute_path():
+			continue
+		var out := folder.path_join(entry)
+		DirAccess.make_dir_recursive_absolute(out.get_base_dir())
+		var f := FileAccess.open(out, FileAccess.WRITE)
+		if f == null:
+			continue
+		f.store_buffer(zip.read_file(entry))
+		f.close()
+		match entry.get_extension().to_lower():
+			"pwn", "map", "inc":
+				maps.append(out)
+			"glb", "dff":
+				models.append(out)
+			"img", "ide":
+				has_game = true
+			"txd":
+				pass
+			_:
+				others.append(entry.get_file())
+	zip.close()
+	if has_game:
+		assets.merge(folder)
+		_rebuild()
+	if not maps.is_empty():
+		maps.sort()
+		await _open_file(maps[0])
+	if not has_game and not models.is_empty():
+		var list: Array = []
+		var at := _to_gta(target)
+		for i in mini(models.size(), 50):
+			list.append({"model": -1, "glb": models[i], "pos": at + Vector3(i * 5.0, 0, 0), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
+		_append_many(list)
+		_focus()
+	if maps.is_empty() and models.is_empty() and not has_game:
+		_say("В архиве нет карт и моделей. Внутри: " + ", ".join(others.slice(0, 8)))
+	else:
+		_say("Из архива: карт %d, моделей %d" % [maps.size(), models.size()])
 
 
 func _restore() -> void:
