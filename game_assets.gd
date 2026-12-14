@@ -4,6 +4,7 @@ extends RefCounted
 var defs := {}        # id -> [имя модели, имя txd]
 var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
+const IMPORTS := "user://imports"
 var _meshes := {}
 var _textures := {}
 
@@ -15,14 +16,58 @@ func scan(folder: String) -> String:
 	_meshes.clear()
 	_textures.clear()
 	_scan_dir(folder, 0)
+	_scan_packs(IMPORTS, 0)
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
 
-## Добавляет файлы к уже прочитанным (например из ZIP).
-func merge(folder: String) -> void:
+## Подключает всё распакованное из архивов.
+func merge_imports() -> void:
 	_meshes.clear()
 	_textures.clear()
-	_scan_dir(folder, 0)
+	_scan_packs(IMPORTS, 0)
+
+
+func _scan_packs(path: String, depth: int) -> void:
+	var dir := DirAccess.open(path)
+	if dir == null or depth > 6:
+		return
+	for sub in dir.get_directories():
+		_scan_packs(path.path_join(sub), depth + 1)
+	for file in dir.get_files():
+		var full := path.path_join(file)
+		match file.get_extension().to_lower():
+			"img":
+				_read_img(full)
+			"ide":
+				_read_ide(full)
+			"dff", "txd":
+				files[file.to_lower()] = [full, 0, -1]
+			"txt":
+				for row in text_rows(full, 5):
+					defs[row[0].to_int()] = [row[1].to_lower(), row[2].to_lower()]
+
+
+## Строки вида "число, ..., ..." с заданным количеством полей.
+static func text_rows(path: String, count: int) -> Array:
+	var out: Array = []
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return out
+	# Текст может быть в CP1251: нужные строки состоят только из ASCII.
+	var bytes := f.get_buffer(f.get_length())
+	for i in bytes.size():
+		if bytes[i] > 127:
+			bytes[i] = 63
+	for line in bytes.get_string_from_ascii().split("\n"):
+		var parts := line.strip_edges().split(",")
+		if parts.size() != count:
+			continue
+		var row := PackedStringArray()
+		for part in parts:
+			row.append(part.strip_edges())
+		if row[0].is_valid_int():
+			out.append(row)
+	return out
 
 
 ## Отдельный .dff; текстуры берутся из .txd с тем же именем или из единственного .txd рядом.

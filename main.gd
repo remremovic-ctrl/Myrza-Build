@@ -8,7 +8,7 @@ enum Tool { SELECT, MOVE, ROTATE, SCALE }
 
 const SETTINGS := "user://settings.cfg"
 const AUTOSAVE := "user://autosave.json"
-const OPEN_FILTER := "*.zip,*.pwn,*.map,*.inc,*.txt,*.json,*.glb,*.dff"
+const OPEN_FILTER := "*.zip*,*.pwn,*.map,*.inc,*.txt,*.json,*.glb,*.dff"
 ## Оси GTA (X, Y, Z) в координатах Godot.
 const AXES: Array[Vector3] = [Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)]
 const AXIS_COLORS: Array[Color] = [Color(0.95, 0.25, 0.3), Color(0.45, 0.85, 0.2), Color(0.25, 0.55, 1.0)]
@@ -110,6 +110,7 @@ func _ready() -> void:
 	press_timer.wait_time = 0.5
 	press_timer.timeout.connect(_on_long_press)
 	add_child(press_timer)
+	assets.merge_imports()
 	start_screen.popup_centered.call_deferred()
 
 
@@ -268,7 +269,7 @@ func _build_ui() -> void:
 	_menu(top, "Добавить", [
 		["Объект игры...", _open_browser],
 		["GLB-модель...", func(): _ask_file(false, ["*.glb"], _add_glb)],
-		["Из ZIP или DFF...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip,*.dff,*.glb"], _open_file))],
+		["Из ZIP или DFF...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _open_file))],
 	])
 	_menu(top, "Объект", [
 		["Копия", _copy_selected],
@@ -1227,7 +1228,7 @@ func _new_map() -> void:
 
 func _open_file(path: String) -> void:
 	var kind := path.get_extension().to_lower()
-	if kind == "zip":
+	if kind.begins_with("zip"):
 		_import_zip(path)
 		return
 	if kind == "glb" or kind == "dff":
@@ -1273,6 +1274,7 @@ func _import_zip(path: String) -> void:
 	var models: Array = []
 	var others := PackedStringArray()
 	var has_game := false
+	var placed: Array = []
 	for entry in zip.get_files():
 		if entry.ends_with("/") or entry.contains("..") or entry.is_absolute_path():
 			continue
@@ -1292,9 +1294,14 @@ func _import_zip(path: String) -> void:
 				has_game = true
 			"txd":
 				pass
+			"txt", "ipl":
+				placed.append_array(_placements(out))
 			_:
 				others.append(entry.get_file())
 	zip.close()
+	if not placed.is_empty():
+		_open_pack(placed)
+		return
 	if has_game:
 		assets.merge(folder)
 		_rebuild()
@@ -1312,6 +1319,40 @@ func _import_zip(path: String) -> void:
 		_say("В архиве нет карт и моделей. Внутри: " + ", ".join(others.slice(0, 8)))
 	else:
 		_say("Из архива: карт %d, моделей %d" % [maps.size(), models.size()])
+
+
+## Размещения в формате IPL: id, имя, интерьер, x, y, z, qx, qy, qz, qw, lod.
+func _placements(path: String) -> Array:
+	var out: Array = []
+	for row in GameAssets.text_rows(path, 11):
+		if row[1].to_lower().begins_with("lod"):
+			continue  # дальние копии тех же объектов
+		# Кватернион в IPL обратный; сразу переводим оси в Godot.
+		var q := Quaternion(-row[6].to_float(), -row[8].to_float(), row[7].to_float(), row[9].to_float()).normalized()
+		var e := Basis(q).get_euler(EULER_ORDER_YXZ)
+		out.append({
+			"model": row[0].to_int(),
+			"pos": Vector3(row[3].to_float(), row[4].to_float(), row[5].to_float()),
+			"rot": Vector3(rad_to_deg(e.x), -rad_to_deg(e.z), rad_to_deg(e.y)),
+			"src": -1,
+		})
+	return out
+
+
+func _open_pack(placed: Array) -> void:
+	assets.merge_imports()
+	map = MapIO.new()
+	objects = placed
+	current_path = ""
+	_reset_document()
+	dirty = true
+	_select(0)
+	_focus()
+	var missing := 0
+	for o in objects:
+		if assets.get_mesh(o.model) == null:
+			missing += 1
+	_say("Карта из архива: объектов %d, без модели %d. Сохраните её: Файл → Сохранить." % [objects.size(), missing])
 
 
 func _restore() -> void:

@@ -21,9 +21,30 @@ func _run() -> void:
 	main._open_file(path)
 	for i in 30:
 		await process_frame
-	if main.objects.size() == 1 and main.objects[0].model == 19379:
-		print("SMOKE OK")
-		quit(0)
-	else:
-		print("SMOKE FAIL: objects = ", main.objects.size())
-		quit(1)
+	if main.objects.size() != 1 or main.objects[0].model != 19379:
+		_fail("pwn zip: objects = %d" % main.objects.size())
+		return
+	# Архив с моделью, текстурой и размещением в текстовом файле.
+	main._import_zip("res://tests/pack.zip.bin")
+	for i in 30:
+		await process_frame
+	if main.objects.size() != 1 or main.objects[0].model != 18495:
+		_fail("pack: objects = %d" % main.objects.size())
+		return
+	var mesh = main.assets.get_mesh(18495)
+	if mesh == null:
+		_fail("pack: model not read")
+		return
+	if mesh.surface_get_material(0).albedo_texture == null:
+		_fail("pack: texture not read")
+		return
+	if absf(main.objects[0].rot.z + 90.0) > 0.1 or main.nodes[0].get_child(0).has_meta("placeholder"):
+		_fail("pack: rotation or node, rot = %s" % main.objects[0].rot)
+		return
+	print("SMOKE OK")
+	quit(0)
+
+
+func _fail(reason: String) -> void:
+	print("SMOKE FAIL: ", reason)
+	quit(1)
