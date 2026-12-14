@@ -32,6 +32,8 @@ jobs:
           mkdir -p build
           godot --headless --export-debug "Android" build/MyrzaBuild.apk
           test -f build/MyrzaBuild.apk
+          unzip -l build/MyrzaBuild.apk | grep -E "lib/armeabi-v7a/.*godot"
+          unzip -l build/MyrzaBuild.apk | grep -E "lib/arm64-v8a/.*godot"
 
       - uses: actions/upload-artifact@v4
         with:
