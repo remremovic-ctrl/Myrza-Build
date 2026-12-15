@@ -4,7 +4,7 @@ extends RefCounted
 var defs := {}        # id -> [имя модели, имя txd]
 var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
-var max_texture := 256   # большие текстуры уменьшаются: экономия памяти телефона
+var max_texture := 16384   # по умолчанию текстуры как в игре; уменьшаются только по выбору в меню
 const IMPORTS := "user://imports"
 var _meshes := {}
 var _textures := {}

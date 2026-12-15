@@ -113,7 +113,7 @@ func _ready() -> void:
 		ui_scale = config.get_value("main", "ui_scale", 1.0)
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
-		assets.max_texture = config.get_value("main", "max_texture", 256)
+		assets.max_texture = config.get_value("main", "texture_limit", 16384)
 		_update_camera()
 		get_window().content_scale_factor = ui_scale
 		var folder: String = config.get_value("main", "game", "")
@@ -1722,11 +1722,11 @@ func _cycle_distance() -> void:
 
 
 func _cycle_textures() -> void:
-	assets.max_texture = _next([128, 256, 1024], assets.max_texture)
-	_set_config("max_texture", assets.max_texture)
+	assets.max_texture = _next([16384, 512, 256], assets.max_texture)
+	_set_config("texture_limit", assets.max_texture)
 	assets.merge_imports()
 	_rebuild(true)
-	_say("Текстуры до %d пикселей" % assets.max_texture)
+	_say("Текстуры: как в игре" if assets.max_texture > 1024 else "Текстуры уменьшены до %d (экономия памяти)" % assets.max_texture)
 
 
 func _export_model(path: String) -> void:
