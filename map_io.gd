@@ -9,6 +9,7 @@ var text := ""
 var kind := ""      # "pwn" или "map"
 var found := 0      # сколько объектов было в исходном файле
 var dynamic := false
+var names := {}     # номер модели -> имя из атрибута id в .map
 
 
 static func _pwn_regex() -> RegEx:
@@ -47,6 +48,7 @@ static func num(v: float) -> String:
 
 func load_text(source: String, extension: String) -> Array:
 	text = source
+	names = {}
 	kind = "map" if extension == "map" else "pwn"
 	var out: Array = []
 	if kind == "pwn":
@@ -65,6 +67,9 @@ func load_text(source: String, extension: String) -> Array:
 	else:
 		for m in _tag_regex().search_all(text):
 			var tag: String = m.get_string()
+			var label := _attr(tag, "id")
+			if label != "" and not label.contains(" ") and not label.begins_with("editor_"):
+				names[_attr(tag, "model").to_int()] = label.to_lower()
 			out.append({
 				"model": _attr(tag, "model").to_int(),
 				"pos": Vector3(_attr(tag, "posX").to_float(), _attr(tag, "posY").to_float(), _attr(tag, "posZ").to_float()),
