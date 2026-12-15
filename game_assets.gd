@@ -7,6 +7,10 @@ var txd_parent := {}
 var max_texture := 16384   # по умолчанию текстуры как в игре; уменьшаются только по выбору в меню
 const IMPORTS := "user://imports"
 var learned := {}           # номер -> имя модели из открытых карт
+var col_index := {}      # имя модели -> [файл .col, смещение записи]
+var _col_cache := {}
+var _col_file := ""
+var _col_data := PackedByteArray()
 var _tex_index = null      # имя текстуры -> txd
 const NAMES := "user://names.json"
 const DAYLIGHT := 90
@@ -95,12 +99,151 @@ func _read_cols() -> void:
 			if not names.has(id):
 				names[id] = {}
 			names[id][model_name] = true
+			if not col_index.has(model_name):
+				col_index[model_name] = [file_name, p]
 			p += 8 + b.decode_u32(p + 4)
 	for id in names:
 		if id > 0 and names[id].size() == 1 and not defs.has(id):
 			var model_name: String = names[id].keys()[0]
 			if files.has(model_name + ".dff"):
 				defs[id] = [model_name, model_name]
+
+
+## Треугольники коллизии модели из .col в осях Godot (пусто, если записи нет).
+func collision_triangles(model: int) -> PackedVector3Array:
+	if not defs.has(model):
+		return PackedVector3Array()
+	var model_name: String = defs[model][0]
+	if _col_cache.has(model_name):
+		return _col_cache[model_name]
+	var out := PackedVector3Array()
+	if col_index.has(model_name):
+		var at: Array = col_index[model_name]
+		if _col_file != at[0]:
+			_col_file = at[0]
+			_col_data = _bytes(at[0])
+		out = _parse_col(_col_data, at[1])
+	_col_cache[model_name] = out
+	return out
+
+
+static func _gta_to_godot(p: Vector3) -> Vector3:
+	return Vector3(p.x, p.z, -p.y)
+
+
+static func _box_triangles(lo: Vector3, hi: Vector3, out: PackedVector3Array) -> void:
+	var c := [
+		Vector3(lo.x, lo.y, lo.z), Vector3(hi.x, lo.y, lo.z), Vector3(hi.x, hi.y, lo.z), Vector3(lo.x, hi.y, lo.z),
+		Vector3(lo.x, lo.y, hi.z), Vector3(hi.x, lo.y, hi.z), Vector3(hi.x, hi.y, hi.z), Vector3(lo.x, hi.y, hi.z)]
+	for f in [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7]]:
+		for k in f:
+			out.append(_gta_to_godot(c[k]))
+
+
+static func _sphere_triangles(centre: Vector3, radius: float, out: PackedVector3Array) -> void:
+	# Грубый шар: 8 долей по 4 пояса достаточно для столбов и урн.
+	var rings := 4
+	var segments := 8
+	for r in rings:
+		var a0 := PI * r / rings
+		var a1 := PI * (r + 1) / rings
+		for s in segments:
+			var b0 := TAU * s / segments
+			var b1 := TAU * (s + 1) / segments
+			var p00 := centre + radius * Vector3(sin(a0) * cos(b0), sin(a0) * sin(b0), cos(a0))
+			var p01 := centre + radius * Vector3(sin(a0) * cos(b1), sin(a0) * sin(b1), cos(a0))
+			var p10 := centre + radius * Vector3(sin(a1) * cos(b0), sin(a1) * sin(b0), cos(a1))
+			var p11 := centre + radius * Vector3(sin(a1) * cos(b1), sin(a1) * sin(b1), cos(a1))
+			for tri in [[p00, p10, p11], [p00, p11, p01]]:
+				for q in tri:
+					out.append(_gta_to_godot(q))
+
+
+static func _vec(b: PackedByteArray, at: int) -> Vector3:
+	return Vector3(b.decode_float(at), b.decode_float(at + 4), b.decode_float(at + 8))
+
+
+## Разбор одной записи COL1, COL2 или COL3: грани, коробки и шары.
+static func _parse_col(b: PackedByteArray, start: int) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	if start + 32 > b.size():
+		return out
+	var kind := b.slice(start, start + 4).get_string_from_ascii()
+	if kind == "COLL":
+		var p := start + 32 + 40
+		if p + 4 > b.size():
+			return out
+		var spheres := b.decode_u32(p)
+		p += 4
+		for i in spheres:
+			if p + 20 > b.size():
+				return out
+			_sphere_triangles(_vec(b, p + 4), b.decode_float(p), out)
+			p += 20
+		p += 4
+		var boxes := b.decode_u32(p)
+		p += 4
+		for i in boxes:
+			if p + 28 > b.size():
+				return out
+			_box_triangles(_vec(b, p), _vec(b, p + 12), out)
+			p += 28
+		var vert_count := b.decode_u32(p)
+		p += 4
+		var vert_at := p
+		p += vert_count * 12
+		var face_count := b.decode_u32(p)
+		p += 4
+		for i in face_count:
+			if p + 16 > b.size():
+				return out
+			var ids := [b.decode_u32(p), b.decode_u32(p + 4), b.decode_u32(p + 8)]
+			p += 16
+			if ids.max() >= vert_count:
+				continue
+			for k in ids:
+				out.append(_gta_to_godot(_vec(b, vert_at + k * 12)))
+		return out
+	if kind != "COL2" and kind != "COL3":
+		return out
+	var base := start + 4
+	var sphere_count := b.decode_u16(start + 72)
+	var box_count := b.decode_u16(start + 74)
+	var face_count2 := b.decode_u16(start + 76)
+	var sphere_at := base + b.decode_u32(start + 84)
+	var box_at := base + b.decode_u32(start + 88)
+	var vert_at2 := base + b.decode_u32(start + 96)
+	var face_at := base + b.decode_u32(start + 100)
+	if sphere_count > 0 and b.decode_u32(start + 84) != 0:
+		for i in sphere_count:
+			var q := sphere_at + i * 20
+			if q + 20 > b.size():
+				break
+			_sphere_triangles(_vec(b, q), b.decode_float(q + 12), out)
+	if box_count > 0 and b.decode_u32(start + 88) != 0:
+		for i in box_count:
+			var q := box_at + i * 28
+			if q + 28 > b.size():
+				break
+			_box_triangles(_vec(b, q), _vec(b, q + 12), out)
+	if face_count2 > 0 and b.decode_u32(start + 100) != 0:
+		for i in face_count2:
+			var q := face_at + i * 8
+			if q + 8 > b.size():
+				break
+			var ids2 := [b.decode_u16(q), b.decode_u16(q + 2), b.decode_u16(q + 4)]
+			var ok := true
+			var pts: Array = []
+			for k in ids2:
+				var v: int = vert_at2 + int(k) * 6
+				if v + 6 > b.size():
+					ok = false
+					break
+				pts.append(Vector3(b.decode_s16(v), b.decode_s16(v + 2), b.decode_s16(v + 4)) / 128.0)
+			if ok:
+				for pt in pts:
+					out.append(_gta_to_godot(pt))
+	return out
 
 
 ## Модели, названные прямо номером (4040.dff), не требуют описания.

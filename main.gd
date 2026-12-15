@@ -101,6 +101,7 @@ var search := LineEdit.new()
 var side_panel := PanelContainer.new()
 var name_label := Label.new()
 var color_button := ColorPickerButton.new()
+var collision_mode := 1
 var eyedrop := false
 var last_input := 0
 var tex_dialog := AcceptDialog.new()
@@ -146,6 +147,7 @@ func _ready() -> void:
 		ui_scale = config.get_value("main", "ui_scale", 1.0)
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
+		collision_mode = config.get_value("main", "collision", 1)
 		load_radius = config.get_value("main", "load_radius", 250.0)
 		assets.zips = config.get_value("main", "zips", [])
 		assets.max_texture = config.get_value("main", "texture_limit", 16384)
@@ -326,6 +328,7 @@ func _build_ui() -> void:
 		[],
 		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
 		["Экспорт выделенного в GLB...", func(): _ask_file(true, ["*.glb"], _export_picked)],
+		["Коллизия в GLB: переключить", _cycle_collision],
 		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
 		[],
 		["Статистика карты", _statistics],
@@ -2166,18 +2169,65 @@ func _clean_copy(source: Node3D, place: Transform3D) -> Node3D:
 	return out
 
 
+const COLLISION_NAMES := ["нет", "из COL игры", "из COL, иначе из самой модели"]
+
+
+func _cycle_collision() -> void:
+	collision_mode = (collision_mode + 1) % 3
+	_set_config("collision", collision_mode)
+	_say("Коллизия в GLB: " + COLLISION_NAMES[collision_mode])
+
+
+## Узел с суффиксом -col Godot при импорте превращает в статичное тело с коллизией.
+func _collision_node(index: int, label: String) -> MeshInstance3D:
+	if collision_mode == 0:
+		return null
+	var triangles := PackedVector3Array()
+	var o: Dictionary = objects[index]
+	if o.model >= 0:
+		triangles = assets.collision_triangles(o.model)
+	if triangles.is_empty() and collision_mode == 2:
+		for mi in _meshes_of(nodes[index]):
+			if mi.has_meta("placeholder"):
+				continue
+			var inverse: Transform3D = nodes[index].global_transform.affine_inverse() * mi.global_transform
+			for p in mi.mesh.get_faces():
+				triangles.append(inverse * p)
+	if triangles.is_empty():
+		return null
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = triangles
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var node := MeshInstance3D.new()
+	node.mesh = mesh
+	node.name = "%s_%d-col" % [label, index]
+	node.transform = nodes[index].global_transform
+	return node
+
+
 func _export_map(path: String) -> void:
 	_finish_loading()
 	var root := Node3D.new()
 	var missing := 0
+	var with_collision := 0
 	for i in nodes.size():
 		var part := _clean_copy(nodes[i], nodes[i].global_transform)
 		if part.get_child_count() == 0:
 			missing += 1
 		root.add_child(part)
+		var solid := _collision_node(i, _title(objects[i]).replace(" ", "_"))
+		if solid:
+			part.add_child(solid)
+			with_collision += 1
 	_write_glb(root, path)
+	var note := ""
+	if collision_mode != 0:
+		note = "\nКоллизия: %d объектов из %d" % [with_collision, nodes.size()]
 	if missing > 0:
-		status.text += "\nБез модели (не попали в GLB): %d" % missing
+		note += "\nБез модели (не попали в GLB): %d" % missing
+	status.text += note
 
 
 func _export_picked(path: String) -> void:
