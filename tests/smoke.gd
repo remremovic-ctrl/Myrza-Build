@@ -57,6 +57,37 @@ func _run() -> void:
 	if main.objects.size() != 1 or main.objects[0].model != 18495:
 		_fail("reopen: objects = %d" % main.objects.size())
 		return
+	# Модели читаются из архива без распаковки, в том числе из .img внутри него.
+	var assets = main.assets
+	if assets.files["mn_sobr.dff"].size() < 4 or assets._bytes("mn_sobr.dff").is_empty():
+		_fail("zip direct read")
+		return
+	var body := PackedByteArray()
+	body.resize(4096)
+	for i in 2048:
+		body[i] = i % 251
+	var img := "VER2".to_ascii_buffer()
+	img.resize(2048)
+	img.encode_u32(4, 1)
+	img.encode_u32(8, 1)
+	img.encode_u16(12, 2)
+	var label := "inside.dff".to_ascii_buffer()
+	for i in label.size():
+		img[16 + i] = label[i]
+	img.append_array(body)
+	var packer := ZIPPacker.new()
+	packer.open("user://img.zip")
+	packer.start_file("models/gta3.img")
+	packer.write_file(img)
+	packer.close_file()
+	packer.close()
+	var entry = assets.zip_entries("user://img.zip")[0]
+	if not assets.zip_extract(entry, "user://out.img") or FileAccess.get_file_as_bytes("user://out.img") != img:
+		_fail("img extract")
+		return
+	if assets.zip_read(entry) != img:
+		_fail("zip read")
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame

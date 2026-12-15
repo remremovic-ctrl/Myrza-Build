@@ -6,6 +6,7 @@ var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
 var max_texture := 16384   # по умолчанию текстуры как в игре; уменьшаются только по выбору в меню
 const IMPORTS := "user://imports"
+var zips: Array = []       # архивы, из которых модели читаются без распаковки
 var _meshes := {}
 var _textures := {}
 var _last_name := ""
@@ -21,6 +22,7 @@ func scan(folder: String) -> String:
 	_textures.clear()
 	_scan_dir(folder, 0)
 	_scan_packs(IMPORTS, 0)
+	_index_zips()
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
 
@@ -30,6 +32,7 @@ func merge_imports() -> void:
 	_meshes.clear()
 	_textures.clear()
 	_scan_packs(IMPORTS, 0)
+	_index_zips()
 
 
 func _scan_packs(path: String, depth: int) -> void:
@@ -115,13 +118,16 @@ func _scan_dir(path: String, depth: int) -> void:
 				files[file.to_lower()] = [full, 0, -1]
 
 
-func _read_img(path: String) -> void:
+func _read_img(path: String, base := 0) -> void:
 	var f := FileAccess.open(path, FileAccess.READ)
-	if f == null or f.get_buffer(4).get_string_from_ascii() != "VER2":
+	if f == null:
+		return
+	f.seek(base)
+	if f.get_buffer(4).get_string_from_ascii() != "VER2":
 		return
 	var count := f.get_32()
 	for i in count:
-		var offset := f.get_32() * 2048
+		var offset := base + f.get_32() * 2048
 		var size := f.get_16()
 		var size2 := f.get_16()
 		var entry := _cstr(f.get_buffer(24), 0, 24).to_lower()
@@ -154,6 +160,8 @@ func _bytes(file_name: String) -> PackedByteArray:
 	if not files.has(file_name):
 		return PackedByteArray()
 	var e: Array = files[file_name]
+	if e.size() > 3:
+		return zip_read(e)
 	var f := FileAccess.open(e[0], FileAccess.READ)
 	if f == null:
 		return PackedByteArray()
@@ -471,3 +479,146 @@ func _read_texture(b: PackedByteArray, p: int, out: Dictionary) -> void:
 		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)))
 	img.generate_mipmaps()
 	out[tex_name] = [ImageTexture.create_from_image(img), alpha]
+
+
+# ---------- ZIP без распаковки ----------
+
+## Оглавление архива. Запись: [архив, заголовок, сжатый размер, метод, размер, crc, имя].
+static func zip_entries(path: String) -> Array:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return []
+	var length := f.get_length()
+	var tail_size := mini(length, 65557)
+	f.seek(length - tail_size)
+	var tail := f.get_buffer(tail_size)
+	var at := tail.size() - 22
+	while at >= 0 and tail.decode_u32(at) != 0x06054b50:
+		at -= 1
+	if at < 0:
+		return []
+	var count := tail.decode_u16(at + 10)
+	var size := tail.decode_u32(at + 12)
+	var start := tail.decode_u32(at + 16)
+	if start >= length:
+		return []
+	f.seek(start)
+	var dir := f.get_buffer(size)
+	var out: Array = []
+	var p := 0
+	for i in count:
+		if p + 46 > dir.size() or dir.decode_u32(p) != 0x02014b50:
+			break
+		var flags := dir.decode_u16(p + 8)
+		var name_length := dir.decode_u16(p + 28)
+		var raw := dir.slice(p + 46, p + 46 + name_length)
+		for k in raw.size():
+			if raw[k] > 127:
+				raw[k] = 95
+		var entry_name := raw.get_string_from_ascii()
+		if not (flags & 1) and not entry_name.ends_with("/"):
+			out.append([path, dir.decode_u32(p + 42), dir.decode_u32(p + 20), dir.decode_u16(p + 10), dir.decode_u32(p + 24), dir.decode_u32(p + 16), entry_name])
+		p += 46 + name_length + dir.decode_u16(p + 30) + dir.decode_u16(p + 32)
+	return out
+
+
+static func _data_start(f: FileAccess, header: int) -> int:
+	f.seek(header + 26)
+	var name_length := f.get_16()
+	var extra := f.get_16()
+	return header + 30 + name_length + extra
+
+
+## ZIP хранит "голый" deflate. Godot умеет gzip, поэтому добавляем к данным его обёртку.
+static func _gzip_head() -> PackedByteArray:
+	return PackedByteArray([31, 139, 8, 0, 0, 0, 0, 0, 0, 3])
+
+
+static func _gzip_tail(e: Array) -> PackedByteArray:
+	var tail := PackedByteArray()
+	tail.resize(8)
+	tail.encode_u32(0, e[5])
+	tail.encode_u32(4, e[4])
+	return tail
+
+
+static func zip_read(e: Array) -> PackedByteArray:
+	var f := FileAccess.open(e[0], FileAccess.READ)
+	if f == null or e[4] == 0:
+		return PackedByteArray()
+	f.seek(_data_start(f, e[1]))
+	var data := f.get_buffer(e[2])
+	if e[3] == 0:
+		return data
+	if e[3] != 8:
+		return PackedByteArray()
+	var packed := _gzip_head()
+	packed.append_array(data)
+	packed.append_array(_gzip_tail(e))
+	return packed.decompress(e[4], FileAccess.COMPRESSION_GZIP)
+
+
+## Большой файл (например .img) распаковывается на диск по частям.
+static func zip_extract(e: Array, out_path: String) -> bool:
+	var f := FileAccess.open(e[0], FileAccess.READ)
+	var out := FileAccess.open(out_path, FileAccess.WRITE)
+	if f == null or out == null:
+		return false
+	f.seek(_data_start(f, e[1]))
+	var left: int = e[2]
+	if e[3] == 0:
+		while left > 0:
+			var part := f.get_buffer(mini(left, 1 << 20))
+			if part.is_empty():
+				return false
+			out.store_buffer(part)
+			left -= part.size()
+		return true
+	var gz := StreamPeerGZIP.new()
+	gz.start_decompression(false, 1 << 20)
+	var chunk := _gzip_head()
+	var tail_sent := false
+	var written := 0
+	while true:
+		var result := gz.put_partial_data(chunk)
+		if result[0] != OK:
+			return false
+		var sent: int = result[1]
+		chunk = chunk.slice(sent)
+		var ready := gz.get_available_bytes()
+		if ready > 0:
+			out.store_buffer(gz.get_data(ready)[1])
+			written += ready
+		if not chunk.is_empty():
+			if sent == 0 and ready == 0:
+				break
+		elif left > 0:
+			chunk = f.get_buffer(mini(left, 65536))
+			if chunk.is_empty():
+				return false
+			left -= chunk.size()
+		elif not tail_sent:
+			chunk = _gzip_tail(e)
+			tail_sent = true
+		elif ready == 0:
+			break
+	return written == e[4]
+
+
+func _index_zips() -> void:
+	for path in zips:
+		if FileAccess.file_exists(path):
+			add_zip(zip_entries(path))
+
+
+## Только записывает, где что лежит. Сами файлы читаются, когда понадобятся.
+func add_zip(entries: Array) -> void:
+	for e in entries:
+		var file_name: String = e[6].get_file().to_lower()
+		var extension := file_name.get_extension()
+		if extension == "dff" or extension == "txd":
+			files[file_name] = e
+		elif extension == "img" and e[3] == 0:
+			var f := FileAccess.open(e[0], FileAccess.READ)
+			if f:
+				_read_img(e[0], _data_start(f, e[1]))
