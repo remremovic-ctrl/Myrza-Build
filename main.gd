@@ -72,6 +72,11 @@ var stick_origin := Vector2.ZERO
 var stick_vec := Vector2.ZERO
 var look_index := -1
 var fly_bar := PanelContainer.new()
+var marker := MeshInstance3D.new()
+var marker_set := false
+var adding := false
+var press_point := Vector3.ZERO
+var press_has_point := false
 var fly_pad := Control.new()
 
 # касания
@@ -86,7 +91,7 @@ var drag_start := {}
 var drag_saved := false
 
 # сцена и интерфейс
-var marker := MeshInstance3D.new()
+var spawn_pin := MeshInstance3D.new()
 var gizmo := Node3D.new()
 var grid := MeshInstance3D.new()
 var ui := Control.new()
@@ -209,6 +214,18 @@ func _build_world() -> void:
 	grid.mesh = lines
 	grid.material_override = _flat(Color(0.6, 0.6, 0.6, 0.25))
 	add_child(grid)
+	var pin := CylinderMesh.new()
+	pin.top_radius = 0.0
+	pin.bottom_radius = 1.2
+	pin.height = 5.0
+	spawn_pin.mesh = pin
+	var pin_material := StandardMaterial3D.new()
+	pin_material.albedo_color = Color(1.0, 0.45, 0.0)
+	pin_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pin_material.no_depth_test = true
+	spawn_pin.material_override = pin_material
+	spawn_pin.visible = false
+	add_child(spawn_pin)
 
 	for axis in 3:
 		var material := _flat(AXIS_COLORS[axis])
@@ -326,7 +343,10 @@ func _build_ui() -> void:
 	_menu(top, "Добавить", [
 		["Объект игры...", _open_browser],
 		["GLB-модель...", func(): _ask_file(false, ["*.glb"], _add_glb)],
-		["Из ZIP или DFF...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _open_file))],
+		["Из файла: ZIP, DFF, GLB (карта остаётся)...", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _add_from_file)],
+		["Метка: поставить в центре экрана", func(): _set_marker(target)],
+		["Метка: убрать", _clear_marker],
+		["Открыть ZIP вместо карты...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _open_file))],
 	])
 	_menu(top, "Объект", [
 		["Копия", _copy_selected],
@@ -539,7 +559,9 @@ func _build_dialogs() -> void:
 
 func _build_popups() -> void:
 	var items := [
-		["Добавить объект сюда", _open_browser],
+		["Поставить метку здесь", _marker_here],
+		["Добавить объект сюда", _add_here],
+		["Убрать метку", _clear_marker],
 		["Вставить код из буфера", _paste_code],
 		["Выделить всё", _select_all],
 		["Показать скрытые", _show_all],
@@ -704,7 +726,7 @@ func _add_from_browser() -> void:
 		_refresh_outliner()
 		_refresh_selection()
 	else:
-		_append({"model": id, "pos": _to_gta(target), "rot": Vector3.ZERO, "src": -1})
+		_append({"model": id, "pos": _to_gta(_spawn_point()), "rot": Vector3.ZERO, "src": -1})
 
 
 func _title(o: Dictionary) -> String:
@@ -1128,7 +1150,7 @@ func _append(o: Dictionary) -> void:
 
 
 func _add_glb(path: String) -> void:
-	_append({"model": -1, "glb": path, "pos": _to_gta(target), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
+	_append({"model": -1, "glb": path, "pos": _to_gta(_spawn_point()), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
 
 
 func _copy_selected() -> void:
@@ -1521,6 +1543,25 @@ func _new_map() -> void:
 	_say("Новая карта")
 
 
+## Добавляет файл в открытую карту. Карта не заменяется и не теряется.
+func _add_from_file(path: String) -> void:
+	var kind := path.get_extension().to_lower()
+	if kind == "glb" or kind == "dff":
+		_add_glb(path)
+		_focus()
+		return
+	if not kind.begins_with("zip"):
+		_say("Для добавления нужен ZIP, DFF или GLB")
+		return
+	if importing:
+		return
+	importing = true
+	adding = true
+	await _unpack(path)
+	adding = false
+	importing = false
+
+
 func _open_file(path: String) -> void:
 	var kind := path.get_extension().to_lower()
 	if kind.begins_with("zip"):
@@ -1644,6 +1685,19 @@ func _unpack(path: String) -> void:
 		if count > best_count:
 			best_count = count
 			best = candidate
+	if adding and (best != "" or not placed.is_empty()):
+		var extra: Array = placed
+		if best != "":
+			var parser2 := MapIO.new()
+			extra = parser2.load_text(FileAccess.get_file_as_string(best), best.get_extension().to_lower())
+			assets.learn(parser2.names)
+		for o in extra:
+			o.src = -1
+		_rebuild(true)
+		_append_many(extra)
+		_focus()
+		_say("Добавлено объектов: %d. Карта осталась." % extra.size())
+		return
 	if best != "":
 		_drop_nodes()
 		await _open_file(best)
@@ -1682,7 +1736,7 @@ func _unpack(path: String) -> void:
 		return
 	# Маленький набор моделей без карты: ставим их в сцену.
 	var list: Array = []
-	var at := _to_gta(target)
+	var at := _to_gta(_spawn_point())
 	for i in models.size():
 		list.append({"model": -1, "glb": models[i], "pos": at + Vector3(i * 5.0, 0, 0), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
 	_append_many(list)
@@ -1985,6 +2039,42 @@ func _update_camera() -> void:
 	# Дальние объекты не рисуются, но при отдалении дальность растёт.
 	camera.far = maxf(draw_distance, distance * 1.6 + 300.0)
 	_update_gizmo()
+	if marker_set:
+		_place_marker_visual()
+
+
+func _place_marker_visual() -> void:
+	var k := maxf(1.0, camera.global_position.distance_to(spawn_pin.get_meta("at")) / 60.0)
+	spawn_pin.scale = Vector3.ONE * k
+	spawn_pin.position = spawn_pin.get_meta("at") + Vector3(0, 2.5 * k, 0)
+
+
+func _set_marker(point: Vector3) -> void:
+	spawn_pin.set_meta("at", point)
+	marker_set = true
+	spawn_pin.visible = true
+	_place_marker_visual()
+	_say("Метка поставлена. Новые объекты появятся здесь.")
+
+
+func _marker_here() -> void:
+	if press_has_point:
+		_set_marker(press_point)
+
+
+func _add_here() -> void:
+	_marker_here()
+	_open_browser()
+
+
+func _clear_marker() -> void:
+	marker_set = false
+	spawn_pin.visible = false
+	_say("Метка убрана: объекты появляются в центре экрана")
+
+
+func _spawn_point() -> Vector3:
+	return spawn_pin.get_meta("at") if marker_set else target
 
 
 func _view(new_yaw: float, new_pitch: float) -> void:
@@ -2258,7 +2348,24 @@ func _hit(index: int, screen: Vector2) -> float:
 	var hit = _bounds(node).grow(0.05).intersects_ray(inverse * origin, inverse.basis * direction)
 	if hit == null:
 		return -1.0
-	return origin.distance_to(node.global_transform * hit)
+	# Коробка только отсеивает: касание должно попасть в саму модель.
+	var best := -1.0
+	for mi in _meshes_of(node):
+		var tri = mi.mesh.get_meta("tri") if mi.mesh.has_meta("tri") else null
+		if tri == null:
+			tri = mi.mesh.generate_triangle_mesh()
+			mi.mesh.set_meta("tri", tri)
+		if tri == null:
+			continue
+		var local: Transform3D = mi.global_transform.affine_inverse()
+		var found: Dictionary = tri.intersect_ray(local * origin, (local.basis * direction).normalized())
+		if found.is_empty():
+			continue
+		var world: Vector3 = mi.global_transform * found.position
+		var d := origin.distance_to(world)
+		if best < 0.0 or d < best:
+			best = d
+	return best
 
 
 func _object_at(screen: Vector2) -> int:
@@ -2271,11 +2378,11 @@ func _object_at(screen: Vector2) -> int:
 			best = i
 	if best >= 0:
 		return best
-	# Палец не попал точно: берём ближайший объект в радиусе ~40 px.
+	# Палец не попал точно: берём ближайший небольшой объект в радиусе ~40 px.
 	var near := 40.0
 	for i in nodes.size():
 		var node: Node3D = nodes[i]
-		if not node.visible:
+		if not node.visible or _bounds(node).size.length() > 60.0:
 			continue
 		var centre := node.global_transform * _bounds(node).get_center()
 		if camera.is_position_behind(centre):
@@ -2314,9 +2421,13 @@ func _on_long_press() -> void:
 		_toggle(index)
 		return
 	touches.clear()
-	var plane := Plane(Vector3.UP, target.y)
-	var point = plane.intersects_ray(camera.project_ray_origin(screen), camera.project_ray_normal(screen))
-	if point != null and camera.global_position.distance_to(point) < distance * 4.0:
-		target = point
-		_update_camera()
+	press_has_point = false
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var point = Plane(Vector3.UP, target.y).intersects_ray(origin, direction)
+	if point == null:
+		point = Plane(Vector3.UP, 0.0).intersects_ray(origin, direction)
+	if point != null and origin.distance_to(point) < maxf(distance * 6.0, 3000.0):
+		press_point = point
+		press_has_point = true
 	context.popup(Rect2i(Vector2i(screen), Vector2i.ZERO))

@@ -10,6 +10,7 @@ var learned := {}           # номер -> имя модели из откры�
 var _tex_index = null      # имя текстуры -> txd
 const NAMES := "user://names.json"
 const DAYLIGHT := 90
+const DAY_MIN := 150
 var zips: Array = []       # архивы, из которых модели читаются без распаковки
 var _meshes := {}
 var _textures := {}
@@ -308,7 +309,7 @@ func _read_geometry(b: PackedByteArray, g: Array, txd: String, mesh: ArrayMesh) 
 		colors.resize(vert_count)
 		for i in vert_count:
 			# В игре поверх этих цветов добавляется дневной свет, иначе всё выходит тёмным.
-			colors[i] = Color8(mini(b[p] + DAYLIGHT, 255), mini(b[p + 1] + DAYLIGHT, 255), mini(b[p + 2] + DAYLIGHT, 255), b[p + 3])
+			colors[i] = Color8(clampi(b[p] + DAYLIGHT, DAY_MIN, 255), clampi(b[p + 1] + DAYLIGHT, DAY_MIN, 255), clampi(b[p + 2] + DAYLIGHT, DAY_MIN, 255), b[p + 3])
 			p += 4
 	var uv_sets := (flags >> 16) & 0xFF
 	if uv_sets == 0:

@@ -231,6 +231,12 @@ func _run() -> void:
 	if absf(main.grid.position.x - 1200.0) > 1.0:
 		_fail("grid does not follow")
 		return
+	# Точное касание: объект внутри большой коробки выбирается, а не коробка.
+	main._set_marker(Vector3(10, 0, 10))
+	if main._spawn_point() != Vector3(10, 0, 10):
+		_fail("marker spawn")
+		return
+	main._clear_marker()
 	print("SMOKE OK")
 	quit(0)
 
