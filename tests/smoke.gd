@@ -259,6 +259,36 @@ func _run() -> void:
 		_fail("eyedrop")
 		return
 	main.eyedrop = false
+	# Посадка на землю: объект над плоскостью опускается на неё.
+	main.objects.resize(main.nodes.size())
+	var floor_mesh := MeshInstance3D.new()
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(50, 50)
+	floor_mesh.mesh = plane
+	floor_mesh.position = Vector3(500, 3, 500)
+	main.add_child(floor_mesh)
+	var cube := MeshInstance3D.new()
+	cube.mesh = BoxMesh.new()
+	var holder := Node3D.new()
+	holder.add_child(cube)
+	main.add_child(holder)
+	holder.position = Vector3(500, 6, 500)
+	main.objects.append({"model": 0, "pos": Vector3(500, -500, 6), "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(holder)
+	holder.set_meta("key", "x")
+	main._select(main.nodes.size() - 1)
+	var floor_node := Node3D.new()
+	main.add_child(floor_node)
+	floor_mesh.reparent(floor_node)
+	main.objects.append({"model": 0, "pos": Vector3(500, -500, 3), "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(floor_node)
+	floor_node.set_meta("key", "y")
+	main._select(main.nodes.size() - 2)
+	main._to_ground()
+	var z: float = main.objects[main.objects.size() - 2].pos.z
+	if absf(z - 3.5) > 0.05:
+		_fail("ground z=%f" % z)
+		return
 	print("SMOKE OK")
 	quit(0)
 

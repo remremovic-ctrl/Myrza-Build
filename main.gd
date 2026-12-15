@@ -369,6 +369,7 @@ func _build_ui() -> void:
 		[],
 		["Сбросить поворот", _reset_rotation],
 		["Выровнять по сетке", _align],
+		["Посадить на землю", _to_ground],
 		[],
 		["Текстура из файла (на выбранное)...", _ask_texture],
 		["Текстура из игры (на выбранное)...", _show_texture_list],
@@ -450,6 +451,7 @@ func _build_ui() -> void:
 	_hold_button(quick, "↓", _move_screen.bind(Vector2(0, -1)))
 	_hold_button(quick, "Выше", _lift.bind(1.0))
 	_hold_button(quick, "Ниже", _lift.bind(-1.0))
+	_button(quick, "На землю", _to_ground)
 	_button(quick, "Скрыть", _hide)
 	_button(quick, "Удалить", _delete)
 	_button(quick, "✕", _select.bind(-1))
@@ -1260,6 +1262,61 @@ func _reset_rotation() -> void:
 	for i in picked:
 		objects[i].rot = Vector3.ZERO
 	_changed()
+
+
+## Высота поверхности под точкой: самая верхняя из тех, что ниже from_y.
+func _ground_at(x: float, z: float, from_y: float, skip: Dictionary) -> float:
+	var origin := Vector3(x, from_y, z)
+	var best := -INF
+	for i in nodes.size():
+		if skip.has(i):
+			continue
+		var node: Node3D = nodes[i]
+		if not node.visible:
+			continue
+		var world: AABB = node.global_transform * _bounds(node)
+		if x < world.position.x or x > world.end.x or z < world.position.z or z > world.end.z or world.position.y > from_y:
+			continue
+		for mi in _meshes_of(node):
+			if mi.has_meta("placeholder"):
+				continue
+			var tri = mi.mesh.get_meta("tri") if mi.mesh.has_meta("tri") else null
+			if tri == null:
+				tri = mi.mesh.generate_triangle_mesh()
+				mi.mesh.set_meta("tri", tri)
+			if tri == null:
+				continue
+			var local: Transform3D = mi.global_transform.affine_inverse()
+			var found: Dictionary = tri.intersect_ray(local * origin, (local.basis * Vector3.DOWN).normalized())
+			if not found.is_empty():
+				best = maxf(best, (mi.global_transform * found.position).y)
+	return best
+
+
+## Опускает (или поднимает) выбранные объекты так, чтобы их низ лёг на поверхность под ними.
+func _to_ground() -> void:
+	if selected < 0:
+		_say("Сначала выберите объект")
+		return
+	var skip := {}
+	for i in picked:
+		skip[i] = true
+	var plan := {}
+	for i in picked:
+		var node: Node3D = nodes[i]
+		var world: AABB = node.global_transform * _bounds(node)
+		var centre := world.get_center()
+		var ground := _ground_at(centre.x, centre.z, world.position.y + 2.0, skip)
+		if ground > -INF:
+			plan[i] = ground - world.position.y
+	if plan.is_empty():
+		_say("Под объектом нет поверхности: земля не найдена или ещё не загружена")
+		return
+	_remember()
+	for i in plan:
+		objects[i].pos.z += plan[i]
+	_changed()
+	_say("Посажено на землю: %d из %d" % [plan.size(), picked.size()])
 
 
 func _align() -> void:
