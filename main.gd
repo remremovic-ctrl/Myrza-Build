@@ -102,6 +102,7 @@ var side_panel := PanelContainer.new()
 var name_label := Label.new()
 var color_button := ColorPickerButton.new()
 var eyedrop := false
+var last_input := 0
 var tex_dialog := AcceptDialog.new()
 var tex_search := LineEdit.new()
 var tex_list := ItemList.new()
@@ -134,7 +135,7 @@ func _ready() -> void:
 	_build_ui()
 	_update_camera()
 	var timer := Timer.new()
-	timer.wait_time = 5.0
+	timer.wait_time = 8.0
 	timer.autostart = true
 	timer.timeout.connect(_autosave)
 	add_child(timer)
@@ -763,16 +764,24 @@ func _title(o: Dictionary) -> String:
 	return "модель %d" % o.model
 
 
+var outliner_row := {}
+var lit_rows: Array = []
+
+
 func _refresh_outliner() -> void:
 	outliner.clear()
+	outliner_row = {}
+	lit_rows = []
 	var query := search.text.strip_edges().to_lower()
 	for i in objects.size():
 		var title := _title(objects[i])
 		if query == "" or title.to_lower().contains(query):
 			var row := outliner.add_item(title)
 			outliner.set_item_metadata(row, i)
+			outliner_row[i] = row
 			if picked.has(i):
 				outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45))
+				lit_rows.append(row)
 
 
 func _on_outliner(row: int) -> void:
@@ -892,6 +901,7 @@ func _make_node(o: Dictionary) -> Node3D:
 		if mesh:
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
+			_limit_range(mi)
 			holder.add_child(mi)
 			_apply_look(holder, o)
 		holder.set_meta("look_o", o)
@@ -948,13 +958,22 @@ func _process(delta: float) -> void:
 	if pending.is_empty():
 		return
 	var started := Time.get_ticks_msec()
-	while not pending.is_empty() and Time.get_ticks_msec() - started < 60:
+	# Пока палец на экране, грузим понемногу, чтобы не дёргалось.
+	var budget := 14 if (not touches.is_empty() or flying) else 45
+	while not pending.is_empty() and Time.get_ticks_msec() - started < budget:
 		_load_next_model()
 	if pending.is_empty():
 		_say("Модели рядом загружены")
 		_update_markers()
 	else:
 		_say("Модели рядом: %d из %d. Можно уже работать." % [pending_total - pending.size(), pending_total])
+
+
+## Мелкие предметы далеко не рисуются: меньше вызовов отрисовки на слабом телефоне.
+func _limit_range(mi: MeshInstance3D) -> void:
+	var size := mi.mesh.get_aabb().size.length()
+	if size < 150.0:
+		mi.visibility_range_end = maxf(200.0, size * 45.0)
 
 
 func _load_next_model() -> void:
@@ -970,6 +989,7 @@ func _load_next_model() -> void:
 			child.queue_free()
 		var mi := MeshInstance3D.new()
 		mi.mesh = mesh
+		_limit_range(mi)
 		holder.add_child(mi)
 		if holder.has_meta("look_o"):
 			_apply_look(holder, holder.get_meta("look_o"))
@@ -1096,16 +1116,18 @@ func _update_markers() -> void:
 
 func _refresh_selection() -> void:
 	_update_markers()
-	var chosen := {}
-	for i in picked:
-		chosen[i] = true
 	outliner.deselect_all()
-	for row in outliner.item_count:
-		var index: int = outliner.get_item_metadata(row)
-		outliner.set_item_custom_bg_color(row, Color(0.8, 0.45, 0.1, 0.45) if chosen.has(index) else Color(0, 0, 0, 0))
-		if index == selected:
-			outliner.select(row)
-			outliner.ensure_current_is_visible()
+	for row in lit_rows:
+		if row < outliner.item_count:
+			outliner.set_item_custom_bg_color(row, Color(0, 0, 0, 0))
+	lit_rows = []
+	for i in picked:
+		if outliner_row.has(i):
+			outliner.set_item_custom_bg_color(outliner_row[i], Color(0.8, 0.45, 0.1, 0.45))
+			lit_rows.append(outliner_row[i])
+	if outliner_row.has(selected):
+		outliner.select(outliner_row[selected])
+		outliner.ensure_current_is_visible()
 	_update_gizmo()
 	_update_properties()
 
@@ -1128,7 +1150,9 @@ func _set_tool(value: int) -> void:
 
 func _remember() -> void:
 	history.append(objects.duplicate(true))
-	if history.size() > 50:
+	# Копия большой карты тяжёлая: на ней хранится меньше шагов.
+	var keep := clampi(60000 / maxi(objects.size(), 1), 4, 50)
+	while history.size() > keep:
 		history.pop_front()
 	future.clear()
 	dirty = true
@@ -1936,7 +1960,7 @@ func _remember_session() -> void:
 	if current_path == "" and objects.is_empty():
 		return
 	autosave_needed = true
-	_autosave()
+	_autosave(true)
 	_set_config("restoring", false)
 
 
@@ -1968,11 +1992,14 @@ func _scene_json() -> String:
 		list.append(c)
 	return JSON.stringify({"kind": map.kind, "text": map.text, "objects": list,
 		"path": current_path, "dirty": dirty,
-		"camera": [target.x, target.y, target.z, yaw, pitch, distance]}, "\t")
+		"camera": [target.x, target.y, target.z, yaw, pitch, distance]})
 
 
-func _autosave() -> void:
+func _autosave(force := false) -> void:
 	if not autosave_needed:
+		return
+	# Пишем только когда палец не на экране: запись большой карты заметна.
+	if not force and (not touches.is_empty() or flying or Time.get_ticks_msec() - last_input < 2500):
 		return
 	var tmp := AUTOSAVE + ".tmp"
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
@@ -2334,6 +2361,7 @@ func _fly_input(event: InputEvent) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	last_input = Time.get_ticks_msec()
 	if flying and (event is InputEventScreenTouch or event is InputEventScreenDrag):
 		_fly_input(event)
 		return
