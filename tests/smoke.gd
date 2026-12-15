@@ -59,8 +59,19 @@ func _run() -> void:
 		return
 	# Модели читаются из архива без распаковки, в том числе из .img внутри него.
 	var assets = main.assets
-	if assets.files["mn_sobr.dff"].size() < 4 or assets._bytes("mn_sobr.dff").is_empty():
-		_fail("zip direct read")
+	if not FileAccess.file_exists("user://imports/pack.zip/mn_sobr.dff") or assets._bytes("mn_sobr.dff").is_empty():
+		_fail("extract: %s" % str(assets.files.get("mn_sobr.dff")))
+		return
+	DirAccess.make_dir_recursive_absolute("user://imports/own")
+	var art := FileAccess.open("user://imports/own/artconfig.txt", FileAccess.WRITE)
+	art.store_string("AddSimpleModel(-1, 19379, -1000, \"my/house.dff\", \"my/house.txd\");\n")
+	art.close()
+	var numbered := FileAccess.open("user://imports/own/4040.dff", FileAccess.WRITE)
+	numbered.store_8(0)
+	numbered.close()
+	assets.merge_imports()
+	if assets.defs.get(-1000) != ["house", "house"] or assets.defs.get(4040) != ["4040", "4040"]:
+		_fail("own models: %s %s" % [str(assets.defs.get(-1000)), str(assets.defs.get(4040))])
 		return
 	var body := PackedByteArray()
 	body.resize(4096)

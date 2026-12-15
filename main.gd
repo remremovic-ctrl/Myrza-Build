@@ -1542,111 +1542,90 @@ func _unpack(path: String) -> void:
 		_say("Не удалось открыть ZIP: он повреждён, зашифрован или нет доступа")
 		return
 	var folder := "user://imports/" + path.get_file().get_basename().validate_filename()
-	_remove_copies(folder)
-	DirAccess.make_dir_recursive_absolute(folder)
+	var source := FileAccess.open(path, FileAccess.READ)
+	var stamp := "%d %d" % [source.get_length() if source else 0, FileAccess.get_modified_time(path)]
+	var cached := FileAccess.get_file_as_string(folder + "/.done") == stamp
 	var maps: Array = []
 	var models: Array = []
 	var placed: Array = []
-	var model_count := 0
-	var has_library := false
 	var has_game := false
-	var others := PackedStringArray()
-	# Наружу достаются только карты и описания: они маленькие.
+	var model_count := 0
+	var started := Time.get_ticks_msec()
+	var shown := started
 	for i in entries.size():
+		if Time.get_ticks_msec() - shown > 200:
+			var left := int((Time.get_ticks_msec() - started) / 1000.0 * (entries.size() - i) / maxi(i, 1))
+			_say("%s: %d из %d, осталось около %d с" % ["Открываю" if cached else "Распаковываю", i, entries.size(), left])
+			await get_tree().process_frame
+			shown = Time.get_ticks_msec()
 		var e: Array = entries[i]
-		var file_name: String = e[6].get_file()
-		var extension := file_name.get_extension().to_lower()
-		var out := folder.path_join("%d_%s" % [i, file_name.validate_filename()])
-		match extension:
-			"pwn", "map", "inc", "txt", "ipl", "ide":
-				var f := FileAccess.open(out, FileAccess.WRITE)
-				if f:
-					f.store_buffer(GameAssets.zip_read(e))
-					f.close()
-				if extension in ["pwn", "map", "inc"]:
-					maps.append(out)
-				elif extension == "ide":
-					has_game = true
-				else:
-					placed.append_array(_placements(out))
-			"dff", "txd":
-				has_library = true
-				if extension == "dff":
-					model_count += 1
-					models.append(e)
-			"img":
-				has_library = true
-				has_game = true
-				if e[3] != 0:
-					_say("Распаковываю %s (%d МБ), это один раз..." % [file_name, e[4] / 1048576])
-					await get_tree().process_frame
-					await get_tree().process_frame
-					if not GameAssets.zip_extract(e, folder.path_join(file_name)):
-						_say("Не удалось распаковать " + file_name + ": не хватает места?")
-						return
-			"glb":
-				var f := FileAccess.open(out, FileAccess.WRITE)
-				if f:
-					f.store_buffer(GameAssets.zip_read(e))
-					f.close()
-					models.append(out)
-			_:
-				others.append(file_name)
-	if has_library and not assets.zips.has(path):
+		var inner: String = e[6].replace("\\", "/")
+		var extension := inner.get_extension().to_lower()
+		if inner.contains("..") or inner.is_absolute_path() or extension == "col":
+			continue
+		var out := folder.path_join(inner)
+		if extension == "dff" or extension == "glb":
+			models.append(out)
+			model_count += 1
+		if not (cached and FileAccess.file_exists(out)):
+			DirAccess.make_dir_recursive_absolute(out.get_base_dir())
+			if not _extract(e, out):
+				_say("Не удалось записать " + inner.get_file() + ". Проверьте свободное место.")
+				return
+		if extension in ["pwn", "map", "inc"]:
+			maps.append(out)
+		elif extension in ["txt", "ipl"]:
+			placed.append_array(_placements(out))
+		elif extension in ["img", "ide"]:
+			has_game = true
+	var done := FileAccess.open(folder + "/.done", FileAccess.WRITE)
+	if done:
+		done.store_string(stamp)
+		done.close()
+	if not assets.zips.has(path):
 		assets.zips.append(path)
 		_set_config("zips", assets.zips)
+	_say("Подключаю модели...")
+	await get_tree().process_frame
 	assets.merge_imports()
-	if not maps.is_empty():
-		maps.sort()
-		await _open_file(maps[0])
-		_rebuild(true)
+	# Из нескольких файлов берём тот, где больше всего объектов.
+	var best := ""
+	var best_count := 0
+	for candidate in maps:
+		var parser := MapIO.new()
+		var count: int = parser.load_text(FileAccess.get_file_as_string(candidate), candidate.get_extension().to_lower()).size()
+		if count > best_count:
+			best_count = count
+			best = candidate
+	if best != "":
+		_drop_nodes()
+		await _open_file(best)
 		return
 	if not placed.is_empty():
 		_open_pack(placed)
 		return
 	_rebuild(true)
-	if has_game or models.size() > 50:
-		_say("Подключено моделей: %d. Теперь откройте карту или нажмите «Добавить»." % maxi(model_count, assets.defs.size()))
-		return
-	if models.is_empty():
-		_say("В архиве нет карт и моделей. Внутри: " + ", ".join(others.slice(0, 8)))
+	if has_game or models.size() > 50 or models.is_empty():
+		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть»." % model_count)
 		return
 	# Маленький набор моделей без карты: ставим их в сцену.
 	var list: Array = []
 	var at := _to_gta(target)
 	for i in models.size():
-		var file: String = ""
-		if models[i] is String:
-			file = models[i]
-		else:
-			var e: Array = models[i]
-			file = folder.path_join(e[6].get_file())
-			_extract_with_textures(entries, e, folder)
-		list.append({"model": -1, "glb": file, "pos": at + Vector3(i * 5.0, 0, 0), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
+		list.append({"model": -1, "glb": models[i], "pos": at + Vector3(i * 5.0, 0, 0), "rot": Vector3.ZERO, "scale": 1.0, "src": -1})
 	_append_many(list)
 	_focus()
 
 
-func _extract_with_textures(entries: Array, model: Array, folder: String) -> void:
-	for e in entries:
-		if e == model or e[6].get_extension().to_lower() == "txd":
-			var out := folder.path_join(e[6].get_file())
-			if not FileAccess.file_exists(out):
-				var f := FileAccess.open(out, FileAccess.WRITE)
-				if f:
-					f.store_buffer(GameAssets.zip_read(e))
-
-
-## Удаляет копии, оставшиеся от прежней распаковки: они занимали место зря.
-func _remove_copies(path: String) -> void:
-	var dir := DirAccess.open(path)
-	if dir == null:
-		return
-	for sub in dir.get_directories():
-		_remove_copies(path.path_join(sub))
-	for file in dir.get_files():
-		if file.get_extension().to_lower() in ["dff", "txd", "col"] or file == ".done":
-			dir.remove(file)
+## Маленькие файлы пишутся сразу, большие по частям.
+func _extract(e: Array, out: String) -> bool:
+	if e[4] > 8 * 1024 * 1024:
+		return GameAssets.zip_extract(e, out)
+	var f := FileAccess.open(out, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_buffer(GameAssets.zip_read(e))
+	return f.get_error() == OK
 
 
 ## Размещения в формате IPL: id, имя, интерьер, x, y, z, qx, qy, qz, qw, lod.

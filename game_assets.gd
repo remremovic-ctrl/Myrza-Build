@@ -22,7 +22,7 @@ func scan(folder: String) -> String:
 	_textures.clear()
 	_scan_dir(folder, 0)
 	_scan_packs(IMPORTS, 0)
-	_index_zips()
+	_numbered_models()
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
 
@@ -32,7 +32,7 @@ func merge_imports() -> void:
 	_meshes.clear()
 	_textures.clear()
 	_scan_packs(IMPORTS, 0)
-	_index_zips()
+	_numbered_models()
 
 
 func _scan_packs(path: String, depth: int) -> void:
@@ -50,9 +50,35 @@ func _scan_packs(path: String, depth: int) -> void:
 				_read_ide(full)
 			"dff", "txd":
 				files[file.to_lower()] = [full, 0, -1]
-			"txt":
+			"txt", "dat", "cfg", "ini":
 				for row in text_rows(full, 5):
 					defs[row[0].to_int()] = [row[1].to_lower(), row[2].to_lower()]
+				_read_simple_models(full)
+			"pwn", "inc":
+				_read_simple_models(full)
+
+
+## Свои модели SA-MP/CRMP: AddSimpleModel(мир, основа, новый_id, "a.dff", "a.txd").
+func _read_simple_models(path: String) -> void:
+	var text := FileAccess.get_file_as_bytes(path)
+	for i in text.size():
+		if text[i] > 127:
+			text[i] = 63
+	var pattern := RegEx.new()
+	pattern.compile("AddSimpleModel(?:Timed)?\\s*\\(\\s*-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*(-?\\d+)\\s*,\\s*\"([^\"]+)\"\\s*,\\s*\"([^\"]+)\"")
+	for found in pattern.search_all(text.get_string_from_ascii()):
+		var dff: String = found.get_string(2).get_file().get_basename().to_lower()
+		var txd: String = found.get_string(3).get_file().get_basename().to_lower()
+		defs[found.get_string(1).to_int()] = [dff, txd]
+
+
+## Модели, названные прямо номером (4040.dff), не требуют описания.
+func _numbered_models() -> void:
+	for file_name in files:
+		if file_name.ends_with(".dff"):
+			var base: String = file_name.get_basename()
+			if base.is_valid_int() and not defs.has(base.to_int()):
+				defs[base.to_int()] = [base, base]
 
 
 ## Строки вида "число, ..., ..." с заданным количеством полей.
