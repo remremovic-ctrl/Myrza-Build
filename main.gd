@@ -30,6 +30,9 @@ var draw_distance := 1500.0
 var repeat_timer := Timer.new()
 var repeat_action := Callable()
 var placeholder_mesh := BoxMesh.new()
+var pending: Array = []     # модели, которые ещё читаются
+var pending_total := 0
+var importing := false
 var snap_button: Button
 var tool_mode: int = Tool.MOVE
 var picked: Array = []      # все выделенные; selected - активный из них
@@ -788,7 +791,12 @@ func _make_node(o: Dictionary) -> Node3D:
 		if holder.get_child_count() > 0:
 			_apply_look(holder, o)
 	else:
-		var mesh := assets.get_mesh(o.model)
+		var mesh: ArrayMesh = null
+		if assets.is_ready(o.model):
+			mesh = assets.get_mesh(o.model)
+		elif not pending.has(o.model):
+			pending.append(o.model)
+			pending_total += 1
 		if mesh:
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
@@ -807,6 +815,46 @@ func _make_node(o: Dictionary) -> Node3D:
 	add_child(holder)
 	_place(holder, o)
 	return holder
+
+
+## Читает модели понемногу, чтобы приложение не зависало.
+func _process(_delta: float) -> void:
+	if pending.is_empty():
+		return
+	var started := Time.get_ticks_msec()
+	while not pending.is_empty() and Time.get_ticks_msec() - started < 30:
+		_load_next_model()
+	if pending.is_empty():
+		pending_total = 0
+		_say("Модели загружены")
+		_update_markers()
+	else:
+		_say("Загружаю модели: %d из %d. Можно уже работать." % [pending_total - pending.size(), pending_total])
+
+
+func _load_next_model() -> void:
+	var model: int = pending.pop_front()
+	var mesh := assets.get_mesh(model)
+	if mesh == null:
+		return
+	for i in mini(objects.size(), nodes.size()):
+		if objects[i].model != model:
+			continue
+		var holder: Node3D = nodes[i]
+		for child in holder.get_children():
+			holder.remove_child(child)
+			child.queue_free()
+		var mi := MeshInstance3D.new()
+		mi.mesh = mesh
+		holder.add_child(mi)
+		if holder.has_meta("bounds"):
+			holder.remove_meta("bounds")
+
+
+func _finish_loading() -> void:
+	while not pending.is_empty():
+		_load_next_model()
+	pending_total = 0
 
 
 func _place(node: Node3D, o: Dictionary) -> void:
@@ -1320,6 +1368,8 @@ func _drop_nodes() -> void:
 	for n in nodes:
 		n.queue_free()
 	nodes = []
+	pending = []
+	pending_total = 0
 	selected = -1
 	picked = []
 
@@ -1377,6 +1427,14 @@ func _open_file(path: String) -> void:
 
 ## Распаковывает архив в память приложения и загружает из него карту или модели.
 func _import_zip(path: String) -> void:
+	if importing:
+		return
+	importing = true
+	await _unpack(path)
+	importing = false
+
+
+func _unpack(path: String) -> void:
 	_say("Распаковываю " + path.get_file() + "...")
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -1390,16 +1448,28 @@ func _import_zip(path: String) -> void:
 	var others := PackedStringArray()
 	var has_game := false
 	var placed: Array = []
-	for entry in zip.get_files():
+	var source := FileAccess.open(path, FileAccess.READ)
+	var stamp := "%d %d" % [source.get_length() if source else 0, FileAccess.get_modified_time(path)]
+	var cached := FileAccess.get_file_as_string(folder + "/.done") == stamp
+	var entries := zip.get_files()
+	var shown := Time.get_ticks_msec()
+	var number := 0
+	for entry in entries:
+		number += 1
+		if Time.get_ticks_msec() - shown > 100:
+			_say("%s: %d из %d" % ["Открываю" if cached else "Распаковываю", number, entries.size()])
+			await get_tree().process_frame
+			shown = Time.get_ticks_msec()
 		if entry.ends_with("/") or entry.contains("..") or entry.is_absolute_path():
 			continue
 		var out := folder.path_join(entry)
-		DirAccess.make_dir_recursive_absolute(out.get_base_dir())
-		var f := FileAccess.open(out, FileAccess.WRITE)
-		if f == null:
-			continue
-		f.store_buffer(zip.read_file(entry))
-		f.close()
+		if not (cached and FileAccess.file_exists(out)):
+			DirAccess.make_dir_recursive_absolute(out.get_base_dir())
+			var f := FileAccess.open(out, FileAccess.WRITE)
+			if f == null:
+				continue
+			f.store_buffer(zip.read_file(entry))
+			f.close()
 		match entry.get_extension().to_lower():
 			"pwn", "map", "inc":
 				maps.append(out)
@@ -1414,6 +1484,10 @@ func _import_zip(path: String) -> void:
 			_:
 				others.append(entry.get_file())
 	zip.close()
+	var done := FileAccess.open(folder + "/.done", FileAccess.WRITE)
+	if done:
+		done.store_string(stamp)
+		done.close()
 	if not placed.is_empty():
 		_open_pack(placed)
 		return
@@ -1466,7 +1540,7 @@ func _open_pack(placed: Array) -> void:
 	_focus()
 	var missing := 0
 	for o in objects:
-		if assets.get_mesh(o.model) == null:
+		if not assets.defs.has(o.model):
 			missing += 1
 	_say("Карта из архива: объектов %d, без модели %d. Сохраните её: Файл → Сохранить." % [objects.size(), missing])
 
@@ -1595,6 +1669,7 @@ func _clean_copy(source: Node3D, place: Transform3D) -> Node3D:
 
 
 func _export_map(path: String) -> void:
+	_finish_loading()
 	var root := Node3D.new()
 	var missing := 0
 	for i in nodes.size():
@@ -1608,6 +1683,7 @@ func _export_map(path: String) -> void:
 
 
 func _export_picked(path: String) -> void:
+	_finish_loading()
 	if picked.is_empty():
 		_say("Сначала выделите объекты")
 		return
@@ -1654,6 +1730,7 @@ func _cycle_textures() -> void:
 
 
 func _export_model(path: String) -> void:
+	_finish_loading()
 	if selected < 0:
 		_say("Сначала выберите объект")
 		return

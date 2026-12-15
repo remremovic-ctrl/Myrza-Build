@@ -8,9 +8,12 @@ var max_texture := 256   # большие текстуры уменьшаютс�
 const IMPORTS := "user://imports"
 var _meshes := {}
 var _textures := {}
+var _last_name := ""
+var _last_data := PackedByteArray()
 
 
 func scan(folder: String) -> String:
+	_last_name = ""
 	defs.clear()
 	files.clear()
 	txd_parent.clear()
@@ -23,6 +26,7 @@ func scan(folder: String) -> String:
 
 ## Подключает всё распакованное из архивов.
 func merge_imports() -> void:
+	_last_name = ""
 	_meshes.clear()
 	_textures.clear()
 	_scan_packs(IMPORTS, 0)
@@ -73,6 +77,7 @@ static func text_rows(path: String, count: int) -> Array:
 
 ## Отдельный .dff; текстуры берутся из .txd с тем же именем или из единственного .txd рядом.
 func mesh_from_file(path: String) -> ArrayMesh:
+	_last_name = ""
 	var data := FileAccess.get_file_as_bytes(path)
 	if data.is_empty():
 		return null
@@ -183,6 +188,11 @@ static func _child(list: Array, type: int) -> Array:
 		if c[0] == type:
 			return c
 	return []
+
+
+## Модель уже прочитана (или прочитать её нечем).
+func is_ready(model: int) -> bool:
+	return _meshes.has(model) or not defs.has(model)
 
 
 func get_mesh(model: int) -> ArrayMesh:
@@ -340,24 +350,35 @@ func _read_materials(b: PackedByteArray, ml: Array, txd: String) -> Array:
 
 
 ## Возвращает [ImageTexture, есть_прозрачность] или пустой массив.
+## Распаковываются только те текстуры, которые нужны моделям.
 func _find_texture(txd: String, tex_name: String) -> Array:
 	var current := txd
 	for i in 4:
 		var dict := _load_txd(current)
-		if dict.has(tex_name):
-			return dict[tex_name]
+		if dict.at.has(tex_name):
+			if not dict.ready.has(tex_name):
+				_read_texture(_txd_bytes(current), dict.at[tex_name], dict.ready)
+			return dict.ready.get(tex_name, [])
 		if not txd_parent.has(current):
 			break
 		current = txd_parent[current]
 	return []
 
 
+func _txd_bytes(txd: String) -> PackedByteArray:
+	if _last_name != txd:
+		_last_name = txd
+		_last_data = _bytes(txd + ".txd")
+	return _last_data
+
+
+## Оглавление архива текстур: имя -> место в файле.
 func _load_txd(txd: String) -> Dictionary:
 	if _textures.has(txd):
 		return _textures[txd]
-	var out := {}
+	var out := {"at": {}, "ready": {}}
 	_textures[txd] = out
-	var b := _bytes(txd + ".txd")
+	var b := _txd_bytes(txd)
 	if b.is_empty():
 		return out
 	var root := _child(_chunks(b, 0, b.size()), 0x16)
@@ -368,7 +389,7 @@ func _load_txd(txd: String) -> Dictionary:
 			continue
 		var s := _child(_chunks(b, native[1], native[2]), 0x01)
 		if not s.is_empty():
-			_read_texture(b, s[1], out)
+			out.at[_cstr(b, s[1] + 8, 32).to_lower()] = s[1]
 	return out
 
 
@@ -389,6 +410,14 @@ func _read_texture(b: PackedByteArray, p: int, out: Dictionary) -> void:
 		q += 1024
 	elif raster & 0x4000:
 		return
+	# Берём готовую уменьшенную копию из файла: так в разы быстрее.
+	var mips := b[p + 85]
+	var level := 1
+	while maxi(w, h) > max_texture and level < mips:
+		q += 4 + b.decode_u32(q)
+		w = maxi(1, w >> 1)
+		h = maxi(1, h >> 1)
+		level += 1
 	var size := b.decode_u32(q)
 	var data := b.slice(q + 4, q + 4 + size)
 

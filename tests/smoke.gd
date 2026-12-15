@@ -41,6 +41,13 @@ func _run() -> void:
 	if absf(main.objects[0].rot.z + 90.0) > 0.1 or main.nodes[0].get_child(0).has_meta("placeholder"):
 		_fail("pack: rotation or node, rot = %s" % main.objects[0].rot)
 		return
+	# Повторное открытие берёт уже распакованные файлы.
+	main._import_zip("res://tests/pack.zip.bin")
+	for i in 30:
+		await process_frame
+	if main.objects.size() != 1 or main.nodes[0].get_child(0).has_meta("placeholder"):
+		_fail("cached pack")
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame
