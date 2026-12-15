@@ -120,6 +120,17 @@ func _run() -> void:
 	if report.missing != 0 or not "pack.zip" in report.text:
 		_fail("report: " + report.text)
 		return
+	# Имя модели берётся из атрибута id в .map, текстура из любого txd.
+	var parser = main.MapIO.new()
+	parser.load_text("<map><object id=\"Kreml_NN1\" model=\"5291\" posX=\"1\" posY=\"2\" posZ=\"3\" rotX=\"0\" rotY=\"0\" rotZ=\"0\"/></map>", "map")
+	assets.learn(parser.names)
+	if assets.defs.get(5291) != ["kreml_nn1", "kreml_nn1"]:
+		_fail("map names: %s" % str(assets.defs.get(5291)))
+		return
+	assets.merge_imports()
+	if assets._find_texture("no_such_txd", "wall").is_empty():
+		_fail("texture index")
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame

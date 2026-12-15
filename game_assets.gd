@@ -6,6 +6,9 @@ var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
 var max_texture := 16384   # по умолчанию текстуры как в игре; уменьшаются только по выбору в меню
 const IMPORTS := "user://imports"
+var learned := {}           # номер -> имя модели из открытых карт
+var _tex_index = null      # имя текстуры -> txd
+const NAMES := "user://names.json"
 var zips: Array = []       # архивы, из которых модели читаются без распаковки
 var _meshes := {}
 var _textures := {}
@@ -14,6 +17,7 @@ var _last_data := PackedByteArray()
 
 
 func scan(folder: String) -> String:
+	_tex_index = null
 	_last_name = ""
 	defs.clear()
 	files.clear()
@@ -24,17 +28,20 @@ func scan(folder: String) -> String:
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
 	_numbered_models()
+	_apply_learned()
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
 
 ## Подключает всё распакованное из архивов.
 func merge_imports() -> void:
+	_tex_index = null
 	_last_name = ""
 	_meshes.clear()
 	_textures.clear()
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
 	_numbered_models()
+	_apply_learned()
 
 
 func _scan_packs(path: String, depth: int) -> void:
@@ -421,7 +428,75 @@ func _find_texture(txd: String, tex_name: String) -> Array:
 		if not txd_parent.has(current):
 			break
 		current = txd_parent[current]
+	# Без описаний неизвестно, в каком txd текстура: ищем по всем.
+	if _tex_index == null:
+		_build_texture_index()
+	if _tex_index.has(tex_name):
+		var other: String = _tex_index[tex_name]
+		var found := _load_txd(other)
+		if found.at.has(tex_name):
+			if not found.ready.has(tex_name):
+				_read_texture(_txd_bytes(other), found.at[tex_name], found.ready)
+			return found.ready.get(tex_name, [])
 	return []
+
+
+## Читает из каждого txd только названия, не загружая картинки.
+func _build_texture_index() -> void:
+	_tex_index = {}
+	for file_name in files:
+		if not file_name.ends_with(".txd"):
+			continue
+		var e: Array = files[file_name]
+		if e.size() > 3:
+			continue
+		var f := FileAccess.open(e[0], FileAccess.READ)
+		if f == null:
+			continue
+		f.seek(e[1])
+		if f.get_32() != 0x16:
+			continue
+		var end: int = e[1] + 12 + f.get_32()
+		var p: int = e[1] + 12
+		while p + 12 <= end:
+			f.seek(p)
+			var type := f.get_32()
+			var size := f.get_32()
+			if type == 0:
+				break
+			if type == 0x15:
+				f.seek(p + 32)
+				var tex_name := _cstr(f.get_buffer(32), 0, 32).to_lower()
+				if not _tex_index.has(tex_name):
+					_tex_index[tex_name] = file_name.get_basename()
+			p += 12 + size
+
+
+## Запоминает имена из карты, чтобы они работали и после перезапуска.
+func learn(names: Dictionary) -> void:
+	if names.is_empty():
+		return
+	for id in names:
+		learned[id] = names[id]
+	var f := FileAccess.open(NAMES, FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(learned))
+	_meshes.clear()
+	_apply_learned()
+
+
+func load_learned() -> void:
+	var data = JSON.parse_string(FileAccess.get_file_as_string(NAMES)) if FileAccess.file_exists(NAMES) else null
+	if data is Dictionary:
+		for key in data:
+			learned[key.to_int()] = data[key]
+
+
+## Описания из .ide и .txt главнее, имена из карты дополняют их.
+func _apply_learned() -> void:
+	for id in learned:
+		if not defs.has(id):
+			defs[id] = [learned[id], learned[id]]
 
 
 func _txd_bytes(txd: String) -> PackedByteArray:

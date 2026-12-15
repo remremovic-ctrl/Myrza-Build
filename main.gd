@@ -103,6 +103,7 @@ var goto_input := LineEdit.new()
 
 func _ready() -> void:
 	get_tree().quit_on_go_back = false
+	assets.load_learned()
 	OS.request_permissions()
 	_build_world()
 	_build_ui()
@@ -1514,6 +1515,7 @@ func _open_file(path: String) -> void:
 	else:
 		map = MapIO.new()
 		objects = map.load_text(content, path.get_extension().to_lower())
+		assets.learn(map.names)
 	current_path = path
 	_reset_document()
 	if not objects.is_empty():
@@ -1605,6 +1607,17 @@ func _unpack(path: String) -> void:
 		_open_pack(placed)
 		return
 	_rebuild(true)
+	var wanted := {}
+	for o in objects:
+		if assets.defs.has(o.model):
+			wanted[assets.defs[o.model][0]] = true
+	var fits := 0
+	for file in models:
+		if wanted.has(file.get_file().get_basename().to_lower()):
+			fits += 1
+	if fits > 0:
+		_say("Подставлено моделей в открытую карту: %d" % fits)
+		return
 	if has_game or models.size() > 50 or models.is_empty():
 		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть»." % model_count)
 		return
@@ -1733,6 +1746,10 @@ func _load_scene(content: String) -> bool:
 	map = MapIO.new()
 	map.kind = data.kind
 	map.text = data.text
+	if map.kind == "map":
+		var parser := MapIO.new()
+		parser.load_text(map.text, "map")
+		assets.learn(parser.names)
 	objects = []
 	for c in data.objects:
 		c.model = int(c.model)
