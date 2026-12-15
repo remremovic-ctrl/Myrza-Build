@@ -88,6 +88,11 @@ func _run() -> void:
 	if assets.zip_read(entry) != img:
 		_fail("zip read")
 		return
+	# Отчёт о недостающих моделях.
+	var report: Dictionary = main._model_report()
+	if report.missing != 0 or not "pack.zip" in report.text:
+		_fail("report: " + report.text)
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame

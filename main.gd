@@ -53,6 +53,7 @@ var ui_scale := 1.0
 var quick := HFlowContainer.new()
 var context := PopupMenu.new()
 var start_screen := AcceptDialog.new()
+var report_dialog := AcceptDialog.new()
 
 # камера
 var camera := Camera3D.new()
@@ -275,6 +276,7 @@ func _build_ui() -> void:
 		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
 		[],
 		["Статистика карты", _statistics],
+		["Проверка моделей", _show_report],
 		["Новые строки: обычные / Dynamic", _toggle_dynamic],
 		["Папка игры...", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _load_game)],
 	])
@@ -515,6 +517,10 @@ func _build_popups() -> void:
 		context.add_item(items[i][0], i)
 	context.id_pressed.connect(func(id): items[id][1].call())
 	ui.add_child(context)
+
+	report_dialog.title = "Проверка моделей"
+	report_dialog.dialog_autowrap = true
+	ui.add_child(report_dialog)
 
 	start_screen.title = "Myrza Build"
 	start_screen.ok_button_text = "Закрыть"
@@ -1285,6 +1291,59 @@ func _goto() -> void:
 	_update_camera()
 
 
+## Объясняет, почему вместо моделей кубики.
+func _model_report() -> Dictionary:
+	var used := {}
+	for o in objects:
+		if o.model >= 0:
+			used[o.model] = true
+	var no_description: Array = []
+	var no_file: Array = []
+	for id in used:
+		if not assets.defs.has(id):
+			no_description.append(id)
+		elif not assets.files.has(assets.defs[id][0] + ".dff"):
+			no_file.append(assets.defs[id][0])
+	no_description.sort()
+	var dff := 0
+	var txd := 0
+	for file_name in assets.files:
+		if file_name.ends_with(".dff"):
+			dff += 1
+		elif file_name.ends_with(".txd"):
+			txd += 1
+	var text := "Моделей на карте: %d\nОписаний (.ide): %d\nФайлов .dff: %d, .txd: %d\n" % [used.size(), assets.defs.size(), dff, txd]
+	text += "\nНет описания: %d" % no_description.size()
+	if not no_description.is_empty():
+		text += " (номера " + ", ".join(PackedStringArray(no_description.slice(0, 6).map(func(v): return str(v)))) + ")"
+	text += "\nНет файла модели: %d" % no_file.size()
+	if not no_file.is_empty():
+		text += " (" + ", ".join(PackedStringArray(no_file.slice(0, 4))) + ")"
+	for path in assets.zips:
+		var kinds := {}
+		for e in GameAssets.zip_entries(path):
+			var extension: String = e[6].get_extension().to_lower()
+			kinds[extension] = kinds.get(extension, 0) + 1
+		var parts := PackedStringArray()
+		for extension in kinds:
+			parts.append("%s: %d" % [extension, kinds[extension]])
+		text += "\n\nВ архиве %s\n%s" % [path.get_file(), ", ".join(parts.slice(0, 14))]
+	if no_description.size() > 0:
+		text += "\n\nНужны файлы описаний: укажите папку GTA SA для ПК (Файл → Папка игры), в ней data/maps/*.ide."
+	return {"text": text, "missing": no_description.size() + no_file.size()}
+
+
+func _show_report() -> void:
+	touches.clear()
+	report_dialog.dialog_text = _model_report().text
+	report_dialog.popup_centered(Vector2i(760, 520))
+
+
+func _report_if_missing() -> void:
+	if _model_report().missing > 0 and not start_screen.visible:
+		_show_report()
+
+
 func _statistics() -> void:
 	var models := {}
 	var glb := 0
@@ -1462,6 +1521,7 @@ func _open_file(path: String) -> void:
 		_update_camera()
 	_remember_session()
 	_say("Объектов: %d" % objects.size())
+	_report_if_missing()
 
 
 ## Распаковывает архив в память приложения и загружает из него карту или модели.
