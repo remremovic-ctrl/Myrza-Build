@@ -306,6 +306,7 @@ func _build_ui() -> void:
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(ui)
 	_build_fly_ui(layer)
+	_build_road_ui(layer)
 
 	var root := _box(ui, VBoxContainer.new())
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -351,6 +352,7 @@ func _build_ui() -> void:
 		["Из файла: ZIP, DFF, GLB (карта остаётся)...", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _add_from_file)],
 		["Метка: поставить в центре экрана", func(): _set_marker(target)],
 		["Метка: убрать", _clear_marker],
+		["Дорога: продолжить от выбранной", _road_begin],
 		["Открыть ZIP вместо карты...", func(): _unless_dirty("Карта из архива заменит текущую.", func(): _ask_file(false, ["*.zip*,*.dff,*.glb"], _open_file))],
 	])
 	_menu(top, "Объект", [
@@ -2612,6 +2614,9 @@ func _tap(screen: Vector2) -> void:
 	var double := now - last_tap < 350 and screen.distance_to(last_tap_pos) < 30.0
 	last_tap = now
 	last_tap_pos = screen
+	if road_mode:
+		_road_add(screen)
+		return
 	var index := _object_at(screen)
 	if eyedrop:
 		eyedrop = false
@@ -2655,3 +2660,347 @@ func _on_long_press() -> void:
 		press_point = point
 		press_has_point = true
 	context.popup(Rect2i(Vector2i(screen), Vector2i.ZERO))
+
+
+# ---------- дороги ----------
+
+var road_mode := false
+var road: Dictionary = {}
+var road_src := -1
+var road_flip := false
+var road_preview := MeshInstance3D.new()
+var road_bar := PanelContainer.new()
+
+
+func _build_road_ui(layer: CanvasLayer) -> void:
+	road_bar.visible = false
+	road_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	road_bar.position.y = 56
+	var row := HBoxContainer.new()
+	road_bar.add_child(row)
+	_button(row, "Построить", _road_build)
+	_button(row, "Назад", _road_undo_point)
+	_button(row, "Другой конец", _road_flip)
+	_button(row, "Отмена", _road_cancel)
+	layer.add_child(road_bar)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(1.0, 0.45, 0.0)
+	m.no_depth_test = true
+	road_preview.material_override = m
+	road_preview.mesh = ImmediateMesh.new()
+	add_child(road_preview)
+
+
+## Берёт у выбранного куска дороги ширину, текстуру и масштаб рисунка.
+func _road_style(index: int, flip: bool) -> Dictionary:
+	var node: Node3D = nodes[index]
+	var found: Array = []
+	var best_size := -1
+	for mi in _meshes_of(node):
+		for s in mi.mesh.get_surface_count():
+			var m: Material = mi.mesh.surface_get_material(s)
+			if m == null or m.resource_name == "":
+				continue
+			var size: int = mi.mesh.surface_get_array_len(s)
+			if size > best_size:
+				best_size = size
+				found = [mi, s, m]
+	if found.is_empty():
+		return {}
+	var mi: MeshInstance3D = found[0]
+	var arrays: Array = mi.mesh.surface_get_arrays(found[1])
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	if verts.size() < 3 or uvs.size() != verts.size():
+		return {}
+	var box := _bounds(node)
+	var axis := 0 if box.size.x >= box.size.z else 2
+	var cross := 2 - axis
+	var mean_pos := Vector2.ZERO
+	var mean_uv := Vector2.ZERO
+	for i in verts.size():
+		mean_pos += Vector2(verts[i][axis], verts[i][cross])
+		mean_uv += uvs[i]
+	mean_pos /= verts.size()
+	mean_uv /= verts.size()
+	var var_a := 0.0
+	var var_c := 0.0
+	var cov := [[0.0, 0.0], [0.0, 0.0]]  # [uv компонента][0 вдоль, 1 поперёк]
+	for i in verts.size():
+		var d := Vector2(verts[i][axis], verts[i][cross]) - mean_pos
+		var e := uvs[i] - mean_uv
+		var_a += d.x * d.x
+		var_c += d.y * d.y
+		cov[0][0] += e.x * d.x
+		cov[0][1] += e.x * d.y
+		cov[1][0] += e.y * d.x
+		cov[1][1] += e.y * d.y
+	if var_a < 0.0001 or var_c < 0.0001:
+		return {}
+	var slope_a := [cov[0][0] / var_a, cov[1][0] / var_a]
+	var slope_c := [cov[0][1] / var_c, cov[1][1] / var_c]
+	# Вдоль дороги рисунок меняется сильнее всего у той координаты текстуры, что идёт по длине.
+	var comp_along := 0 if absf(slope_a[0]) >= absf(slope_a[1]) else 1
+	var comp_across := 1 - comp_along
+	var s_along: float = slope_a[comp_along]
+	var s_across: float = slope_c[comp_across]
+	var scale_f := node.global_transform.basis.x.length()
+	var dir_sign := -1.0 if flip else 1.0
+	var axis_vec := Vector3.ZERO
+	axis_vec[axis] = dir_sign
+	var cross_vec := Vector3.ZERO
+	cross_vec[cross] = 1.0
+	var forward := (node.global_transform.basis * axis_vec).normalized()
+	forward.y = 0.0
+	forward = forward.normalized()
+	var right := forward.cross(Vector3.UP).normalized()
+	var across_world := (node.global_transform.basis * cross_vec).normalized()
+	var across_sign := 1.0 if right.dot(across_world) >= 0.0 else -1.0
+	var mid := box.get_center()
+	mid[axis] = box.end[axis] if not flip else box.position[axis]
+	mid.y = box.end.y
+	var end_point: Vector3 = node.global_transform * mid
+	var mean_color := Color.WHITE
+	var colors = arrays[Mesh.ARRAY_COLOR]
+	if colors is PackedColorArray and colors.size() > 0:
+		var sum := Vector3.ZERO
+		for c in colors:
+			sum += Vector3(c.r, c.g, c.b)
+		sum /= colors.size()
+		mean_color = Color(sum.x, sum.y, sum.z)
+	var centre_cross: float = box.get_center()[cross]
+	var u0: float = mean_uv[comp_across] - s_across * (mean_pos.y - centre_cross)
+	var v_end: float = mean_uv[comp_along] + s_along * (mid[axis] - mean_pos.x)
+	var m: Material = found[2]
+	return {
+		"tex": m.resource_name,
+		"alpha": m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED,
+		"col": [mean_color.r, mean_color.g, mean_color.b],
+		"w": (box.size[cross] if cross >= 0 else 1.0) * scale_f,
+		"sf": s_along * dir_sign / scale_f,
+		"sw": s_across * across_sign / scale_f,
+		"u0": u0,
+		"v0": v_end,
+		"comp_a": comp_along,
+		"pts": [[end_point.x, end_point.y, end_point.z]],
+		"t0": [forward.x, 0.0, forward.z],
+	}
+
+
+func _road_begin() -> void:
+	if selected < 0:
+		_say("Выберите кусок дороги, от которого продолжать")
+		return
+	var o: Dictionary = objects[selected]
+	road_src = selected
+	road_flip = false
+	if o.has("road"):
+		road = o.road.duplicate(true)
+	else:
+		if o.model < 0:
+			_say("Это не кусок дороги из игры. Выберите дорогу из карты.")
+			return
+		road = _road_style(selected, false)
+		if road.is_empty():
+			_say("У объекта нет текстуры из игры: дорогу построить не от чего")
+			return
+	road_mode = true
+	road_bar.visible = true
+	_road_preview()
+	_say("Дорога: нажимайте на землю там, куда она должна идти, потом «Построить»")
+
+
+func _road_flip() -> void:
+	if road_src < 0 or objects[road_src].has("road"):
+		_say("Конец меняется только у куска из игры")
+		return
+	road_flip = not road_flip
+	road = _road_style(road_src, road_flip)
+	_road_preview()
+
+
+func _road_cancel() -> void:
+	road_mode = false
+	road_bar.visible = false
+	road_preview.mesh.clear_surfaces()
+	_say("Дорога отменена")
+
+
+func _road_undo_point() -> void:
+	if road.pts.size() > 1 and not (objects[road_src].has("road") and road.pts.size() <= objects[road_src].road.pts.size()):
+		road.pts.pop_back()
+		_road_preview()
+
+
+func _surface_point(screen: Vector2) -> Variant:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := -1.0
+	for i in nodes.size():
+		var d := _hit(i, screen)
+		if d >= 0.0 and (best < 0.0 or d < best):
+			best = d
+	if best >= 0.0:
+		return origin + direction * best
+	var last: Array = road.pts.back()
+	return Plane(Vector3.UP, last[1]).intersects_ray(origin, direction)
+
+
+func _road_add(screen: Vector2) -> void:
+	var point = _surface_point(screen)
+	if point == null:
+		_say("Мимо земли")
+		return
+	road.pts.append([point.x, point.y, point.z])
+	_road_preview()
+
+
+static func _road_points(r: Dictionary) -> Array:
+	var out: Array = []
+	for p in r.pts:
+		out.append(Vector3(p[0], p[1], p[2]))
+	return out
+
+
+## Плавная линия через точки: [[положение, направление], ...] с шагом около 2 м.
+static func _road_samples(r: Dictionary) -> Array:
+	var pts := _road_points(r)
+	if pts.size() < 2:
+		return []
+	var curve := Curve3D.new()
+	var start := Vector3(r.t0[0], r.t0[1], r.t0[2]).normalized()
+	for i in pts.size():
+		var tangent := start
+		if i == pts.size() - 1:
+			tangent = (pts[i] - pts[i - 1]).normalized()
+		elif i > 0:
+			tangent = (pts[i + 1] - pts[i - 1]).normalized()
+		var length_in: float = pts[i].distance_to(pts[i - 1]) / 3.0 if i > 0 else 0.0
+		var length_out: float = pts[i].distance_to(pts[i + 1]) / 3.0 if i < pts.size() - 1 else 0.0
+		curve.add_point(pts[i], -tangent * length_in, tangent * length_out)
+	var line := curve.tessellate_even_length(6, 2.0)
+	var out: Array = []
+	for k in line.size():
+		var a := line[maxi(k - 1, 0)]
+		var b := line[mini(k + 1, line.size() - 1)]
+		var t := b - a
+		t.y = 0.0
+		if t.length() < 0.0001:
+			t = start
+		out.append([line[k], t.normalized()])
+	return out
+
+
+func _road_preview() -> void:
+	var im: ImmediateMesh = road_preview.mesh
+	im.clear_surfaces()
+	var samples := _road_samples(road)
+	var pts := _road_points(road)
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	var lift := Vector3(0, 0.3, 0)
+	for k in range(1, samples.size()):
+		im.surface_add_vertex(samples[k - 1][0] + lift)
+		im.surface_add_vertex(samples[k][0] + lift)
+	for p in pts:
+		im.surface_add_vertex(p + lift)
+		im.surface_add_vertex(p + lift + Vector3(0, 6, 0))
+	if samples.is_empty() and pts.size() > 0:
+		im.surface_add_vertex(pts[0])
+		im.surface_add_vertex(pts[0] + Vector3(0, 6, 0))
+	im.surface_end()
+
+
+func _road_material(r: Dictionary) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.vertex_color_use_as_albedo = true
+	m.vertex_color_is_srgb = true
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
+	m.resource_name = r.tex
+	var found: Array = assets._find_texture("", r.tex)
+	if not found.is_empty():
+		m.albedo_texture = found[0]
+	if r.alpha:
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+	return m
+
+
+func _road_mesh(r: Dictionary, samples: Array, centre: Vector3) -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var colors := PackedColorArray()
+	var normals := PackedVector3Array()
+	var indices := PackedInt32Array()
+	var half: float = r.w * 0.5
+	var color := Color(r.col[0], r.col[1], r.col[2])
+	var along: float = 0.0
+	for k in samples.size():
+		var p: Vector3 = samples[k][0]
+		if k > 0:
+			along += p.distance_to(samples[k - 1][0])
+		var t: Vector3 = samples[k][1]
+		var right := t.cross(Vector3.UP).normalized()
+		var v: float = r.v0 + r.sf * along
+		for side in [-1.0, 1.0]:
+			verts.append(p + right * half * side + Vector3(0, 0.03, 0) - centre)
+			var u: float = r.u0 + r.sw * half * side
+			uvs.append(Vector2(u, v) if r.comp_a == 1 else Vector2(v, u))
+			colors.append(color)
+			normals.append(Vector3.UP)
+		if k > 0:
+			var i := k * 2
+			indices.append_array([i - 2, i - 1, i, i - 1, i + 1, i])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.surface_set_material(0, _road_material(r))
+	return mesh
+
+
+func _road_build() -> void:
+	var samples := _road_samples(road)
+	if samples.size() < 2:
+		_say("Поставьте хотя бы одну точку, куда пойдёт дорога")
+		return
+	# Слишком крутой поворот даёт складки: предупреждаем.
+	var tight := false
+	for k in range(1, samples.size()):
+		var angle: float = samples[k - 1][1].angle_to(samples[k][1])
+		if angle > 0.001 and samples[k][0].distance_to(samples[k - 1][0]) / angle < road.w * 0.5:
+			tight = true
+			break
+	var centre := Vector3.ZERO
+	for s in samples:
+		centre += s[0]
+	centre /= samples.size()
+	var mesh := _road_mesh(road, samples, centre)
+	var holder := Node3D.new()
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	holder.add_child(mi)
+	DirAccess.make_dir_recursive_absolute("user://roads")
+	var path := "user://roads/road_%d.glb" % Time.get_ticks_msec()
+	_write_glb(holder, path)
+	var entry := {"model": -1, "glb": path, "pos": _to_gta(centre), "rot": Vector3.ZERO,
+		"scale": 1.0, "src": -1, "road": road.duplicate(true)}
+	entry.road.erase("replace")
+	road_mode = false
+	road_bar.visible = false
+	road_preview.mesh.clear_surfaces()
+	if objects[road_src].has("road"):
+		_remember()
+		objects[road_src] = entry
+		nodes[road_src].queue_free()
+		nodes[road_src] = _make_node(entry)
+		_select(road_src)
+		_refresh_outliner()
+	else:
+		_append(entry)
+	_say("Дорога построена" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else ""))

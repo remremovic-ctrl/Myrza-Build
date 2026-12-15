@@ -289,6 +289,11 @@ func _run() -> void:
 	if absf(z - 3.5) > 0.05:
 		_fail("ground z=%f" % z)
 		return
+	var road_test := {"pts": [[0, 0, 0], [0, 0, -20], [10, 0, -40]], "t0": [0, 0, -1]}
+	var road_samples: Array = main._road_samples(road_test)
+	if road_samples.size() < 15 or road_samples[0][1].distance_to(Vector3(0, 0, -1)) > 0.05:
+		_fail("road samples %d" % road_samples.size())
+		return
 	print("SMOKE OK")
 	quit(0)
 
