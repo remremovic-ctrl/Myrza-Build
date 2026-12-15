@@ -48,6 +48,15 @@ func _run() -> void:
 	if main.objects.size() != 1 or main.nodes[0].get_child(0).has_meta("placeholder"):
 		_fail("cached pack")
 		return
+	# Повторный запуск должен открыть ту же карту.
+	main._remember_session()
+	main._new_map()
+	main._restore()
+	for i in 10:
+		await process_frame
+	if main.objects.size() != 1 or main.objects[0].model != 18495:
+		_fail("reopen: objects = %d" % main.objects.size())
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame

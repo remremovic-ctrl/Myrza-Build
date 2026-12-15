@@ -118,7 +118,7 @@ func _ready() -> void:
 		get_window().content_scale_factor = ui_scale
 		var folder: String = config.get_value("main", "game", "")
 		if folder != "" and DirAccess.dir_exists_absolute(folder):
-			_load_game(folder)
+			await _load_game(folder)
 	press_timer.one_shot = true
 	press_timer.wait_time = 0.5
 	press_timer.timeout.connect(_on_long_press)
@@ -128,14 +128,14 @@ func _ready() -> void:
 		repeat_timer.wait_time = 0.08
 		repeat_action.call())
 	add_child(repeat_timer)
-	start_screen.popup_centered.call_deferred()
+	_reopen_last(config)
 
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
 		_unless_dirty("Выйти без сохранения?", func(): get_tree().quit())
 	elif what == NOTIFICATION_APPLICATION_PAUSED:
-		_autosave()
+		_remember_session()
 
 
 func _build_world() -> void:
@@ -1422,6 +1422,7 @@ func _open_file(path: String) -> void:
 	if not objects.is_empty():
 		target = _to_godot(objects[0].pos)
 		_update_camera()
+	_remember_session()
 	_say("Объектов: %d" % objects.size())
 
 
@@ -1538,6 +1539,7 @@ func _open_pack(placed: Array) -> void:
 	dirty = true
 	_select(0)
 	_focus()
+	_remember_session()
 	var missing := 0
 	for o in objects:
 		if not assets.defs.has(o.model):
@@ -1545,15 +1547,45 @@ func _open_pack(placed: Array) -> void:
 	_say("Карта из архива: объектов %d, без модели %d. Сохраните её: Файл → Сохранить." % [objects.size(), missing])
 
 
+## Открывает то, на чём остановились. Если в прошлый раз на этом месте
+## приложение закрылось (например не хватило памяти), сам больше не открывает.
+func _reopen_last(config: ConfigFile) -> void:
+	var crashed: bool = config.get_value("main", "restoring", false)
+	if crashed or not FileAccess.file_exists(AUTOSAVE):
+		_set_config("restoring", false)
+		start_screen.popup_centered.call_deferred()
+		return
+	_set_config("restoring", true)
+	_restore()
+	get_tree().create_timer(15.0).timeout.connect(_set_config.bind("restoring", false))
+
+
+## Запоминает карту и камеру. Пустой сценой прошлую работу не затирает.
+func _remember_session() -> void:
+	if current_path == "" and objects.is_empty():
+		return
+	autosave_needed = true
+	_autosave()
+	_set_config("restoring", false)
+
+
 func _restore() -> void:
 	var content := FileAccess.get_file_as_string(AUTOSAVE)
 	if content == "" or not _load_scene(content):
 		_say("Автосохранения нет")
 		return
-	current_path = ""
+	var data: Dictionary = JSON.parse_string(content)
+	current_path = data.get("path", "")
 	_reset_document()
-	dirty = true
-	_say("Восстановлено объектов: %d" % objects.size())
+	dirty = data.get("dirty", true)
+	var view: Array = data.get("camera", [])
+	if view.size() == 6:
+		target = Vector3(view[0], view[1], view[2])
+		yaw = view[3]
+		pitch = view[4]
+		distance = view[5]
+		_update_camera()
+	_say("Открыто то, на чём остановились. Объектов: %d" % objects.size())
 
 
 func _scene_json() -> String:
@@ -1563,7 +1595,9 @@ func _scene_json() -> String:
 		c.pos = [o.pos.x, o.pos.y, o.pos.z]
 		c.rot = [o.rot.x, o.rot.y, o.rot.z]
 		list.append(c)
-	return JSON.stringify({"kind": map.kind, "text": map.text, "objects": list}, "\t")
+	return JSON.stringify({"kind": map.kind, "text": map.text, "objects": list,
+		"path": current_path, "dirty": dirty,
+		"camera": [target.x, target.y, target.z, yaw, pitch, distance]}, "\t")
 
 
 func _autosave() -> void:
