@@ -101,6 +101,7 @@ var search := LineEdit.new()
 var side_panel := PanelContainer.new()
 var name_label := Label.new()
 var color_button := ColorPickerButton.new()
+var eyedrop := false
 var tex_dialog := AcceptDialog.new()
 var tex_search := LineEdit.new()
 var tex_list := ItemList.new()
@@ -370,6 +371,7 @@ func _build_ui() -> void:
 		[],
 		["Текстура из файла (на выбранное)...", _ask_texture],
 		["Текстура из игры (на выбранное)...", _show_texture_list],
+		["Пипетка: взять текстуру с другого объекта", _start_eyedrop],
 		["Убрать запечённый цвет (тёмная земля)", _flat_colors],
 		["Убрать цвет и текстуру", _clear_look],
 	])
@@ -1560,6 +1562,34 @@ func _set_game_texture(tex_name: String) -> void:
 	_say("Текстура %s залита на выбранное: %d" % [tex_name, picked.size()])
 
 
+func _start_eyedrop() -> void:
+	if not _need_selection():
+		return
+	eyedrop = true
+	_say("Пипетка: нажмите на объект, чью текстуру взять. Она зальётся на выбранное.")
+
+
+## Главная текстура объекта: у поверхности с наибольшим числом треугольников.
+func _dominant_texture(index: int) -> String:
+	var o: Dictionary = objects[index]
+	if o.has("gtex"):
+		return o.gtex
+	var best := ""
+	var best_size := -1
+	for mi in _meshes_of(nodes[index]):
+		for i in mi.mesh.get_surface_count():
+			var m: Material = mi.mesh.surface_get_material(i)
+			if m == null or m.resource_name == "":
+				continue
+			var size: int = mi.mesh.surface_get_array_index_len(i)
+			if size <= 0:
+				size = mi.mesh.surface_get_array_len(i)
+			if size > best_size:
+				best_size = size
+				best = m.resource_name
+	return best
+
+
 func _flat_colors() -> void:
 	if not _need_selection():
 		return
@@ -2498,6 +2528,17 @@ func _tap(screen: Vector2) -> void:
 	last_tap = now
 	last_tap_pos = screen
 	var index := _object_at(screen)
+	if eyedrop:
+		eyedrop = false
+		if index < 0:
+			_say("Пипетка: мимо объекта, отменено")
+			return
+		var found := _dominant_texture(index)
+		if found == "":
+			_say("У этого объекта нет текстуры из игры")
+			return
+		_set_game_texture(found)
+		return
 	if multi:
 		_toggle(index)
 		return

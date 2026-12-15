@@ -253,6 +253,12 @@ func _run() -> void:
 	if main.objects[0].has("gtex"):
 		_fail("clear look")
 		return
+	main._select(0)
+	main._start_eyedrop()
+	if not main.eyedrop:
+		_fail("eyedrop")
+		return
+	main.eyedrop = false
 	print("SMOKE OK")
 	quit(0)
 

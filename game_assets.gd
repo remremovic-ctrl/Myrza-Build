@@ -489,6 +489,7 @@ func _read_materials(b: PackedByteArray, ml: Array, txd: String) -> Array:
 					var tex_name := _cstr(b, strings[0][1], strings[0][2] - strings[0][1]).to_lower()
 					var found: Array = _find_texture(txd, tex_name)
 					if not found.is_empty():
+						material.resource_name = tex_name
 						material.albedo_texture = found[0]
 						if found[1]:
 							material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
