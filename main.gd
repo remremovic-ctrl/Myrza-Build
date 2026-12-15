@@ -321,6 +321,9 @@ func _build_ui() -> void:
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
 		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
 		["Сохранить", _save],
+		["Сохранить версию (слот)", _save_version],
+		["Проверка карты...", _check_map],
+		["Последние карты и версии...", _show_slots],
 		["Сохранить как PWN...", func(): _ask_file(true, ["*.pwn"], _save_map.bind("pwn"))],
 		["Сохранить как MAP...", func(): _ask_file(true, ["*.map"], _save_map.bind("map"))],
 		["Сохранить сцену...", func(): _ask_file(true, ["*.json"], _save_scene)],
@@ -481,6 +484,8 @@ func _build_ui() -> void:
 	bottom.add_child(status)
 
 	_build_dialogs()
+	_build_slots_dialog()
+	_build_check_dialog()
 	_build_popups()
 
 
@@ -616,6 +621,9 @@ func _build_popups() -> void:
 	_start_button(column, "Открыть карту", func(): _ask_file(false, [OPEN_FILTER], _open_file))
 	_start_button(column, "Новая карта", _new_map)
 	_start_button(column, "Продолжить (автосохранение)", _restore)
+	_start_button(column, "Последние карты и версии", func():
+		start_screen.hide()
+		_show_slots())
 	_start_button(column, "Выбрать папку игры", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _load_game))
 	ui.add_child(start_screen)
 
@@ -1753,6 +1761,7 @@ func _new_map() -> void:
 	map = MapIO.new()
 	objects = []
 	current_path = ""
+	current_slot = ""
 	_reset_document()
 	_say("Новая карта")
 
@@ -1804,6 +1813,7 @@ func _open_file(path: String) -> void:
 		objects = map.load_text(content, path.get_extension().to_lower())
 		assets.learn(map.names)
 	current_path = path
+	current_slot = ""
 	_reset_document()
 	if not objects.is_empty():
 		target = _to_godot(objects[0].pos)
@@ -1992,6 +2002,7 @@ func _open_pack(placed: Array) -> void:
 	map = MapIO.new()
 	objects = placed
 	current_path = ""
+	current_slot = ""
 	_reset_document()
 	dirty = true
 	_select(0)
@@ -2031,8 +2042,13 @@ func _restore() -> void:
 	if content == "" or not _load_scene(content):
 		_say("Автосохранения нет")
 		return
+	_apply_loaded(content)
+
+
+func _apply_loaded(content: String) -> void:
 	var data: Dictionary = JSON.parse_string(content)
 	current_path = data.get("path", "")
+	current_slot = data.get("slot", "")
 	_reset_document()
 	dirty = data.get("dirty", true)
 	var view: Array = data.get("camera", [])
@@ -2045,6 +2061,230 @@ func _restore() -> void:
 	_say("Открыто то, на чём остановились. Объектов: %d" % objects.size())
 
 
+# ---------- проверка карты ----------
+
+var check_dialog := AcceptDialog.new()
+var check_groups := {}
+
+
+func _check_map() -> void:
+	touches.clear()
+	var missing: Array = []
+	var twins: Array = []
+	var odd: Array = []
+	var floating: Array = []
+	var buried: Array = []
+	var seen := {}
+	for i in objects.size():
+		var o: Dictionary = objects[i]
+		if o.model >= 0 and not assets.defs.has(o.model):
+			missing.append(i)
+		var key := "%d|%.2f|%.2f|%.2f|%.0f|%.0f|%.0f" % [o.model, o.pos.x, o.pos.y, o.pos.z, o.rot.x, o.rot.y, o.rot.z]
+		if o.model < 0:
+			key += "|" + str(o.get("glb", ""))
+		if seen.has(key):
+			twins.append(i)
+		seen[key] = true
+		var p: Vector3 = o.pos
+		if not (is_finite(p.x) and is_finite(p.y) and is_finite(p.z)) or absf(p.x) > 20000.0 or absf(p.y) > 20000.0 or absf(p.z) > 5000.0:
+			odd.append(i)
+	# Воздух и земля: только у загруженных моделей рядом и не дольше пары секунд.
+	var started := Time.get_ticks_msec()
+	var order: Array = range(mini(objects.size(), nodes.size()))
+	order.sort_custom(func(a, b): return nodes[a].position.distance_to(target) < nodes[b].position.distance_to(target))
+	var tested := 0
+	for i in order:
+		if Time.get_ticks_msec() - started > 2500:
+			break
+		var node: Node3D = nodes[i]
+		if objects[i].model >= 0 and not assets.is_ready(objects[i].model):
+			continue
+		var world: AABB = node.global_transform * _bounds(node)
+		if world.size.length() > 60.0 or world.size.length() < 0.2:
+			continue
+		var centre := world.get_center()
+		var ground := _ground_at(centre.x, centre.z, world.position.y + 3.0, {i: true})
+		tested += 1
+		if ground == -INF:
+			continue
+		var gap := world.position.y - ground
+		if gap > 1.5:
+			floating.append(i)
+		elif gap < -1.5:
+			buried.append(i)
+	check_groups = {"model": missing, "twin": twins, "odd": odd, "air": floating, "ground": buried}
+	var text := "Объектов: %d\n\n" % objects.size()
+	text += "Без модели (нет описания): %d\n" % missing.size()
+	text += "Дубли (одно и то же место): %d\n" % twins.size()
+	text += "Странные координаты: %d\n" % odd.size()
+	text += "Висят в воздухе (возможно): %d\n" % floating.size()
+	text += "Утонули в земле (возможно): %d\n" % buried.size()
+	text += "\nВоздух и землю проверил у %d ближайших загруженных объектов." % tested
+	check_dialog.dialog_text = text
+	check_dialog.popup_centered(Vector2i(640, 440))
+
+
+func _select_group(name: String) -> void:
+	var list: Array = check_groups.get(name, [])
+	if list.is_empty():
+		_say("Таких объектов нет")
+		return
+	picked = list.duplicate()
+	selected = picked[0]
+	_refresh_selection()
+	_focus()
+	check_dialog.hide()
+	_say("Выделено: %d" % picked.size())
+
+
+func _build_check_dialog() -> void:
+	check_dialog.title = "Проверка карты"
+	check_dialog.ok_button_text = "Закрыть"
+	check_dialog.dialog_autowrap = true
+	for pair in [["Выделить без модели", "model"], ["Выделить дубли", "twin"], ["Выделить в воздухе", "air"], ["Выделить в земле", "ground"], ["Выделить странные", "odd"]]:
+		check_dialog.add_button(pair[0], false, pair[1])
+	check_dialog.custom_action.connect(_select_group)
+	ui.add_child(check_dialog)
+
+
+# ---------- слоты и последние карты ----------
+
+const SLOTS := "user://slots"
+const MAX_SLOTS := 30
+var current_slot := ""
+var slots_dialog := ConfirmationDialog.new()
+var slots_list := ItemList.new()
+var slot_ids: Array = []
+var last_thumb := 0
+
+
+func _slot_for(path: String) -> String:
+	if path != "":
+		return "p%d" % absi(path.hash())
+	return "n%d" % int(Time.get_unix_time_from_system())
+
+
+func _slot_title() -> String:
+	return current_path.get_file() if current_path != "" else "Без названия"
+
+
+func _slot_index() -> Array:
+	var data = JSON.parse_string(FileAccess.get_file_as_string(SLOTS + "/index.json")) if FileAccess.file_exists(SLOTS + "/index.json") else null
+	return data if data is Array else []
+
+
+func _write_slot_index(list: Array) -> void:
+	var f := FileAccess.open(SLOTS + "/index.json", FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(list))
+
+
+## Записывает снимок карты в слот: сама сцена, картинка и строка в списке.
+func _save_slot(id: String, json: String, title: String, with_thumb: bool) -> void:
+	if id == "" or objects.is_empty():
+		return
+	DirAccess.make_dir_recursive_absolute(SLOTS)
+	var f := FileAccess.open("%s/%s.json" % [SLOTS, id], FileAccess.WRITE)
+	if f == null:
+		return
+	f.store_string(json)
+	f.close()
+	if with_thumb and Time.get_ticks_msec() - last_thumb > 20000 or not FileAccess.file_exists("%s/%s.png" % [SLOTS, id]):
+		last_thumb = Time.get_ticks_msec()
+		var image := get_viewport().get_texture().get_image()
+		if image and image.get_width() > 0:
+			image.resize(256, int(256.0 * image.get_height() / image.get_width()), Image.INTERPOLATE_BILINEAR)
+			image.save_png("%s/%s.png" % [SLOTS, id])
+	var list := _slot_index().filter(func(row): return row.id != id)
+	list.push_front({"id": id, "name": title, "time": Time.get_datetime_string_from_system(false, true), "count": objects.size()})
+	while list.size() > MAX_SLOTS:
+		var old: Dictionary = list.pop_back()
+		DirAccess.remove_absolute("%s/%s.json" % [SLOTS, old.id])
+		DirAccess.remove_absolute("%s/%s.png" % [SLOTS, old.id])
+	_write_slot_index(list)
+
+
+## Отдельная версия: не затирается автосохранением, можно вернуться к ней позже.
+func _save_version() -> void:
+	if objects.is_empty():
+		_say("Карта пуста: нечего сохранять")
+		return
+	var id := "v%d" % int(Time.get_unix_time_from_system())
+	var stamp := Time.get_time_string_from_system()
+	var keep := current_slot
+	current_slot = id
+	var json := _scene_json()
+	current_slot = keep
+	_save_slot(id, json, "%s · версия %s" % [_slot_title(), stamp], true)
+	_say("Версия сохранена: %s %s" % [_slot_title(), stamp])
+
+
+func _show_slots() -> void:
+	touches.clear()
+	_autosave(true)
+	slots_list.clear()
+	slot_ids = []
+	for row in _slot_index():
+		var thumb := "%s/%s.png" % [SLOTS, row.id]
+		var icon: Texture2D = null
+		if FileAccess.file_exists(thumb):
+			var image := Image.load_from_file(thumb)
+			if image:
+				icon = ImageTexture.create_from_image(image)
+		var index := slots_list.add_item("%s\n%d объектов · %s" % [row.name, int(row.count), str(row.time).replace("T", " ")], icon)
+		slot_ids.append(row.id)
+		slots_list.set_item_metadata(index, row.id)
+	if slot_ids.is_empty():
+		_say("Сохранённых карт пока нет")
+		return
+	slots_dialog.popup_centered(Vector2i(700, 560))
+
+
+func _open_slot() -> void:
+	var rows := slots_list.get_selected_items()
+	if rows.is_empty():
+		return
+	var id: String = slots_list.get_item_metadata(rows[0])
+	var content := FileAccess.get_file_as_string("%s/%s.json" % [SLOTS, id])
+	if content == "" or not _load_scene(content):
+		_say("Не удалось открыть сохранённую карту")
+		return
+	_apply_loaded(content)
+	# Версию автосохранение не должно затирать.
+	current_slot = id if not id.begins_with("v") else ""
+	_say("Открыто: %d объектов" % objects.size())
+
+
+func _delete_slot() -> void:
+	var rows := slots_list.get_selected_items()
+	if rows.is_empty():
+		return
+	var id: String = slots_list.get_item_metadata(rows[0])
+	DirAccess.remove_absolute("%s/%s.json" % [SLOTS, id])
+	DirAccess.remove_absolute("%s/%s.png" % [SLOTS, id])
+	_write_slot_index(_slot_index().filter(func(row): return row.id != id))
+	slots_list.remove_item(rows[0])
+	if id == current_slot:
+		current_slot = ""
+
+
+func _build_slots_dialog() -> void:
+	slots_dialog.title = "Последние карты и версии"
+	slots_dialog.ok_button_text = "Открыть"
+	slots_dialog.add_button("Удалить", true, "delete")
+	slots_dialog.custom_action.connect(func(action): if action == "delete": _delete_slot())
+	slots_list.max_columns = 1
+	slots_list.icon_mode = ItemList.ICON_MODE_LEFT
+	slots_list.fixed_icon_size = Vector2i(160, 90)
+	slots_list.custom_minimum_size = Vector2(640, 440)
+	slots_list.item_activated.connect(func(_i):
+		_open_slot()
+		slots_dialog.hide())
+	slots_dialog.add_child(slots_list)
+	slots_dialog.confirmed.connect(_open_slot)
+	ui.add_child(slots_dialog)
+
+
 func _scene_json() -> String:
 	var list: Array = []
 	for o in objects:
@@ -2053,7 +2293,7 @@ func _scene_json() -> String:
 		c.rot = [o.rot.x, o.rot.y, o.rot.z]
 		list.append(c)
 	return JSON.stringify({"kind": map.kind, "text": map.text, "objects": list,
-		"path": current_path, "dirty": dirty,
+		"path": current_path, "dirty": dirty, "slot": current_slot,
 		"camera": [target.x, target.y, target.z, yaw, pitch, distance]})
 
 
@@ -2064,12 +2304,17 @@ func _autosave(force := false) -> void:
 	if not force and (not touches.is_empty() or flying or Time.get_ticks_msec() - last_input < 2500):
 		return
 	var tmp := AUTOSAVE + ".tmp"
+	if force and current_slot == "":
+		current_slot = _slot_for(current_path)
+	var json := _scene_json()
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f:
-		f.store_string(_scene_json())
+		f.store_string(json)
 		f.close()
 		DirAccess.rename_absolute(tmp, AUTOSAVE)
 		autosave_needed = false
+		if force:
+			_save_slot(current_slot, json, _slot_title(), true)
 
 
 func _load_scene(content: String) -> bool:

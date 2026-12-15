@@ -294,6 +294,24 @@ func _run() -> void:
 	if road_samples.size() < 15 or road_samples[0][1].distance_to(Vector3(0, 0, -1)) > 0.05:
 		_fail("road samples %d" % road_samples.size())
 		return
+	main.current_slot = ""
+	main._autosave(true)
+	if main._slot_index().is_empty() or not FileAccess.file_exists("user://slots/index.json"):
+		_fail("slots index")
+		return
+	main._save_version()
+	var versions := 0
+	for row in main._slot_index():
+		if str(row.id).begins_with("v"):
+			versions += 1
+	if versions < 1:
+		_fail("version slot")
+		return
+	main._check_map()
+	if main.check_groups.is_empty() or not main.check_groups.has("twin"):
+		_fail("map check")
+		return
+	main.check_dialog.hide()
 	print("SMOKE OK")
 	quit(0)
 
