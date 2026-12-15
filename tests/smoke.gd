@@ -18,6 +18,8 @@ func _run() -> void:
 	root.add_child(main)
 	for i in 3:
 		await process_frame
+	while not main.booted:
+		await process_frame
 	main._open_file(path)
 	for i in 30:
 		await process_frame
@@ -206,6 +208,17 @@ func _run() -> void:
 		_fail("streaming queue: %s" % str(main.pending))
 		return
 	print("big map, ms: ", Time.get_ticks_msec() - started)
+	# Полёт: вход, ход вперёд, выход.
+	var fly_from: Vector3 = main.camera.global_position
+	main._toggle_fly()
+	main.stick_vec = Vector2(0, -1)
+	for i in 10:
+		await process_frame
+	var moved: float = main.camera.global_position.distance_to(fly_from)
+	main._toggle_fly()
+	if not main.flying == false or moved < 1.0 or main.camera.global_position.distance_to(fly_from) < 1.0:
+		_fail("fly: moved %f" % moved)
+		return
 	print("SMOKE OK")
 	quit(0)
 

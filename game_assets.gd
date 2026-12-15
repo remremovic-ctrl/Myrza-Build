@@ -9,6 +9,7 @@ const IMPORTS := "user://imports"
 var learned := {}           # номер -> имя модели из открытых карт
 var _tex_index = null      # имя текстуры -> txd
 const NAMES := "user://names.json"
+const DAYLIGHT := 90
 var zips: Array = []       # архивы, из которых модели читаются без распаковки
 var _meshes := {}
 var _textures := {}
@@ -312,7 +313,8 @@ func _read_geometry(b: PackedByteArray, g: Array, txd: String, mesh: ArrayMesh) 
 	if flags & 0x08:
 		colors.resize(vert_count)
 		for i in vert_count:
-			colors[i] = Color8(b[p], b[p + 1], b[p + 2], b[p + 3])
+			# В игре поверх этих цветов добавляется дневной свет, иначе всё выходит тёмным.
+			colors[i] = Color8(mini(b[p] + DAYLIGHT, 255), mini(b[p + 1] + DAYLIGHT, 255), mini(b[p + 2] + DAYLIGHT, 255), b[p + 3])
 			p += 4
 	var uv_sets := (flags >> 16) & 0xFF
 	if uv_sets == 0:
@@ -347,6 +349,14 @@ func _read_geometry(b: PackedByteArray, g: Array, txd: String, mesh: ArrayMesh) 
 	if has_normals:
 		normals = _read_vectors(b, p, vert_count)
 
+	# Настоящее деление по материалам лежит в BinMesh: игра берёт его.
+	# В треугольниках у многих моделей везде стоит материал 0.
+	var split := _read_bin_mesh(b, kids)
+	if not split.is_empty():
+		by_material = split
+	if not uvs.is_empty():
+		_rebase_uvs(uvs, by_material)
+
 	var materials := _read_materials(b, ml, txd)
 	for mat_id in by_material:
 		var arrays: Array = []
@@ -358,14 +368,90 @@ func _read_geometry(b: PackedByteArray, g: Array, txd: String, mesh: ArrayMesh) 
 			arrays[Mesh.ARRAY_TEX_UV] = uvs
 		if not colors.is_empty():
 			arrays[Mesh.ARRAY_COLOR] = colors
+		if by_material[mat_id].is_empty():
+			continue
 		arrays[Mesh.ARRAY_INDEX] = PackedInt32Array(by_material[mat_id])
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		if mat_id < materials.size():
 			var material: StandardMaterial3D = materials[mat_id].duplicate()
 			material.vertex_color_use_as_albedo = not colors.is_empty()
+			material.vertex_color_is_srgb = true
+			material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 			if normals.is_empty():
 				material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			mesh.surface_set_material(mesh.get_surface_count() - 1, material)
+
+
+## материал -> индексы вершин. Пусто, если блока BinMesh в модели нет.
+func _read_bin_mesh(b: PackedByteArray, kids: Array) -> Dictionary:
+	var out := {}
+	var extension := _child(kids, 0x03)
+	if extension.is_empty():
+		return out
+	var bin := _child(_chunks(b, extension[1], extension[2]), 0x50E)
+	if bin.is_empty():
+		return out
+	var p: int = bin[1]
+	var strip := b.decode_u32(p) == 1
+	var count := b.decode_u32(p + 4)
+	p += 12
+	for m in count:
+		if p + 8 > bin[2]:
+			break
+		var n := b.decode_u32(p)
+		var material := b.decode_u32(p + 4)
+		p += 8
+		if p + n * 4 > bin[2]:
+			break
+		if not out.has(material):
+			out[material] = []
+		var list: Array = out[material]
+		if strip:
+			for i in range(n - 2):
+				var x := b.decode_u32(p + i * 4)
+				var y := b.decode_u32(p + i * 4 + 4)
+				var z := b.decode_u32(p + i * 4 + 8)
+				if x == y or y == z or x == z:
+					continue
+				if i % 2 == 0:
+					list.append_array([x, z, y])
+				else:
+					list.append_array([x, y, z])
+		else:
+			for i in range(0, n - 2, 3):
+				list.append_array([b.decode_u32(p + i * 4), b.decode_u32(p + i * 4 + 8), b.decode_u32(p + i * 4 + 4)])
+		p += n * 4
+	return out
+
+
+## Сдвигает повторяющиеся координаты текстуры ближе к нулю на целое число.
+## Картинка не меняется, но на слабых телефонах большие числа дают "кашу".
+static func _rebase_uvs(uvs: PackedVector2Array, by_material: Dictionary) -> void:
+	var parent := PackedInt32Array()
+	parent.resize(uvs.size())
+	for i in uvs.size():
+		parent[i] = i
+	for material in by_material:
+		var list: Array = by_material[material]
+		for i in range(0, list.size(), 3):
+			var a := _root_of(parent, list[i])
+			for k in [1, 2]:
+				var other := _root_of(parent, list[i + k])
+				if other != a:
+					parent[other] = a
+	var low := {}
+	for i in uvs.size():
+		var r := _root_of(parent, i)
+		low[r] = uvs[i] if not low.has(r) else low[r].min(uvs[i])
+	for i in uvs.size():
+		uvs[i] -= low[_root_of(parent, i)].floor()
+
+
+static func _root_of(parent: PackedInt32Array, i: int) -> int:
+	while parent[i] != i:
+		parent[i] = parent[parent[i]]
+		i = parent[i]
+	return i
 
 
 ## GTA (Z вверх) -> Godot (Y вверх).

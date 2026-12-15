@@ -62,6 +62,18 @@ var yaw := 0.6
 var pitch := -0.7
 var distance := 40.0
 
+# полёт
+var flying := false
+var fly_speed := 40.0
+var fly_up := 0.0
+var fly_saved_distance := 40.0
+var stick_index := -1
+var stick_origin := Vector2.ZERO
+var stick_vec := Vector2.ZERO
+var look_index := -1
+var fly_bar := PanelContainer.new()
+var fly_pad := Control.new()
+
 # касания
 var touches := {}
 var moved := 0.0
@@ -101,6 +113,10 @@ var goto_dialog := AcceptDialog.new()
 var goto_input := LineEdit.new()
 
 
+var game_folder := ""
+var booted := false
+
+
 func _ready() -> void:
 	get_tree().quit_on_go_back = false
 	assets.load_learned()
@@ -125,19 +141,29 @@ func _ready() -> void:
 		assets.max_texture = config.get_value("main", "texture_limit", 16384)
 		_update_camera()
 		get_window().content_scale_factor = ui_scale
-		var folder: String = config.get_value("main", "game", "")
-		if folder != "" and DirAccess.dir_exists_absolute(folder):
-			await _load_game(folder)
+		game_folder = config.get_value("main", "game", "")
 	press_timer.one_shot = true
 	press_timer.wait_time = 0.5
 	press_timer.timeout.connect(_on_long_press)
 	add_child(press_timer)
-	assets.merge_imports()
 	repeat_timer.timeout.connect(func():
 		repeat_timer.wait_time = 0.08
 		repeat_action.call())
 	add_child(repeat_timer)
+	# Сначала показываем окно, тяжёлое чтение файлов — в фоне, чтобы не висеть на заставке.
+	_say("Читаю список моделей…")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var worker := Thread.new()
+	worker.start(assets.merge_imports)
+	while worker.is_alive():
+		await get_tree().create_timer(0.1).timeout
+	worker.wait_to_finish()
+	_say("Готово")
+	if game_folder != "" and DirAccess.dir_exists_absolute(game_folder):
+		await _load_game(game_folder)
 	_reopen_last(config)
+	booted = true
 
 
 func _notification(what: int) -> void:
@@ -255,6 +281,7 @@ func _build_ui() -> void:
 	ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(ui)
+	_build_fly_ui(layer)
 
 	var root := _box(ui, VBoxContainer.new())
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -323,6 +350,7 @@ func _build_ui() -> void:
 		["Сверху", _view.bind(0.0, -PI / 2.0)],
 		["Спереди", _view.bind(0.0, 0.0)],
 		["Сбоку", _view.bind(PI / 2.0, 0.0)],
+		["Режим полёта", _toggle_fly],
 		["Перспектива / орто", _toggle_ortho],
 		["К выбранному", _focus],
 		["Вся карта", _view_all],
@@ -859,7 +887,9 @@ func _queue_models(reach: float) -> void:
 	pending_total = pending.size()
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
+	if flying:
+		_fly_step(delta)
 	var reach := _reach()
 	if stream_dirty or target.distance_to(stream_center) > stream_reach * 0.25 or reach > stream_reach * 1.25:
 		_queue_models(reach)
@@ -1974,7 +2004,112 @@ func _focus() -> void:
 
 # ---------- касания ----------
 
+func _build_fly_ui(layer: CanvasLayer) -> void:
+	fly_pad.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	fly_pad.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	fly_pad.visible = false
+	fly_pad.draw.connect(func():
+		var size := fly_pad.size
+		var base := stick_origin if stick_index >= 0 else Vector2(size.x * 0.15, size.y * 0.72)
+		fly_pad.draw_circle(base, 80, Color(1, 1, 1, 0.12))
+		fly_pad.draw_arc(base, 80, 0, TAU, 40, Color(1, 1, 1, 0.5), 3.0)
+		fly_pad.draw_circle(base + stick_vec * 70.0, 34, Color(1, 1, 1, 0.45)))
+	layer.add_child(fly_pad)
+	fly_bar.visible = false
+	fly_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	fly_bar.position.y = 56
+	var row := HBoxContainer.new()
+	fly_bar.add_child(row)
+	var up := _button(row, "▲ Вверх", func(): pass)
+	up.button_down.connect(func(): fly_up = 1.0)
+	up.button_up.connect(func(): fly_up = 0.0)
+	var down := _button(row, "▼ Вниз", func(): pass)
+	down.button_down.connect(func(): fly_up = -1.0)
+	down.button_up.connect(func(): fly_up = 0.0)
+	_button(row, "Медл.", _fly_speed_change.bind(0.5))
+	_button(row, "Быстр.", _fly_speed_change.bind(2.0))
+	_button(row, "Выйти", _toggle_fly)
+	layer.add_child(fly_bar)
+
+
+func _toggle_fly() -> void:
+	flying = not flying
+	if flying:
+		fly_saved_distance = distance
+		var pos := camera.global_position
+		distance = 0.05
+		camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+		_update_camera()
+		target = pos - Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ).z * distance
+		_update_camera()
+		_deselect_for_fly()
+		_say("Полёт: левый палец — идти, правый — смотреть")
+	else:
+		var basis := Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ)
+		var pos := target + basis.z * distance
+		distance = fly_saved_distance
+		target = pos - basis.z * distance
+		stick_index = -1
+		look_index = -1
+		stick_vec = Vector2.ZERO
+		_update_camera()
+		_say("Обычный режим")
+	fly_bar.visible = flying
+	fly_pad.visible = flying
+	fly_pad.queue_redraw()
+	stream_dirty = true
+
+
+func _deselect_for_fly() -> void:
+	touches.clear()
+	press_timer.stop()
+
+
+func _fly_step(delta: float) -> void:
+	var basis := Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ)
+	var move := -basis.z * -stick_vec.y + basis.x * stick_vec.x
+	move += Vector3.UP * fly_up
+	if move.length() > 0.001:
+		target += move * fly_speed * move_speed * delta
+		_update_camera()
+
+
+func _fly_speed_change(factor: float) -> void:
+	fly_speed = clampf(fly_speed * factor, 2.0, 2000.0)
+	_say("Скорость полёта: %d" % int(fly_speed * move_speed))
+
+
+func _fly_input(event: InputEvent) -> void:
+	var size := get_viewport().get_visible_rect().size
+	if event is InputEventScreenTouch:
+		if event.pressed:
+			if event.position.x < size.x * 0.4 and event.position.y > size.y * 0.3 and stick_index < 0:
+				stick_index = event.index
+				stick_origin = event.position
+				stick_vec = Vector2.ZERO
+			elif look_index < 0 and event.position.x >= size.x * 0.4:
+				look_index = event.index
+		else:
+			if event.index == stick_index:
+				stick_index = -1
+				stick_vec = Vector2.ZERO
+			elif event.index == look_index:
+				look_index = -1
+		fly_pad.queue_redraw()
+	elif event is InputEventScreenDrag:
+		if event.index == stick_index:
+			stick_vec = ((event.position - stick_origin) / 90.0).limit_length(1.0)
+			fly_pad.queue_redraw()
+		elif event.index == look_index:
+			yaw -= event.relative.x * 0.005
+			pitch = clampf(pitch - event.relative.y * 0.005, -1.55, 1.55)
+			_update_camera()
+
+
 func _unhandled_input(event: InputEvent) -> void:
+	if flying and (event is InputEventScreenTouch or event is InputEventScreenDrag):
+		_fly_input(event)
+		return
 	if event is InputEventScreenTouch:
 		if event.pressed:
 			if touches.is_empty():
