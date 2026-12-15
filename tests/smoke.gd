@@ -237,6 +237,22 @@ func _run() -> void:
 		_fail("marker spawn")
 		return
 	main._clear_marker()
+	# Текстура и цвет только на выбранное.
+	main._select(0)
+	var untouched: Node3D = main.nodes[main.nodes.size() - 1]
+	main._set_game_texture("nonexistent")
+	main._flat_colors()
+	main.color_button.color = Color(1, 0, 0)
+	main._apply_color()
+	if main.objects[0].get("gtex", "") != "nonexistent" or not main.objects[0].get("flat", false) \
+			or main.objects[0].get("color", "") != "ff0000" or main.objects[main.objects.size() - 1].has("gtex") \
+			or not is_instance_valid(untouched):
+		_fail("per-object look")
+		return
+	main._clear_look()
+	if main.objects[0].has("gtex"):
+		_fail("clear look")
+		return
 	print("SMOKE OK")
 	quit(0)
 

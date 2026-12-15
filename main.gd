@@ -101,6 +101,9 @@ var search := LineEdit.new()
 var side_panel := PanelContainer.new()
 var name_label := Label.new()
 var color_button := ColorPickerButton.new()
+var tex_dialog := AcceptDialog.new()
+var tex_search := LineEdit.new()
+var tex_list := ItemList.new()
 var spins: Array[SpinBox] = []   # pos XYZ, rot XYZ, размер
 var tool_buttons: Array[Button] = []
 var dialog := FileDialog.new()
@@ -365,7 +368,9 @@ func _build_ui() -> void:
 		["Сбросить поворот", _reset_rotation],
 		["Выровнять по сетке", _align],
 		[],
-		["Текстура GLB...", _ask_texture],
+		["Текстура из файла (на выбранное)...", _ask_texture],
+		["Текстура из игры (на выбранное)...", _show_texture_list],
+		["Убрать запечённый цвет (тёмная земля)", _flat_colors],
 		["Убрать цвет и текстуру", _clear_look],
 	])
 	_menu(top, "Вид", [
@@ -497,7 +502,7 @@ func _build_side_panel(parent: Node) -> void:
 		spin.value_changed.connect(_on_spin.bind(i))
 		table.add_child(spin)
 		spins.append(spin)
-	color_button.text = "Цвет GLB"
+	color_button.text = "Цвет объекта"
 	color_button.custom_minimum_size = Vector2(0, 40)
 	color_button.popup_closed.connect(_apply_color)
 	column.add_child(color_button)
@@ -528,6 +533,25 @@ func _build_dialogs() -> void:
 	column.add_child(browser_list)
 	browser.confirmed.connect(_add_from_browser)
 	ui.add_child(browser)
+
+	tex_dialog.title = "Текстура из игры"
+	tex_dialog.ok_button_text = "Залить"
+	var tex_column := VBoxContainer.new()
+	tex_dialog.add_child(tex_column)
+	tex_search.placeholder_text = "Название текстуры"
+	tex_search.text_changed.connect(func(_t): _fill_textures())
+	tex_column.add_child(tex_search)
+	tex_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tex_list.custom_minimum_size = Vector2(0, 380)
+	tex_list.item_activated.connect(func(i):
+		_set_game_texture(tex_list.get_item_text(i))
+		tex_dialog.hide())
+	tex_column.add_child(tex_list)
+	tex_dialog.confirmed.connect(func():
+		var rows := tex_list.get_selected_items()
+		if not rows.is_empty():
+			_set_game_texture(tex_list.get_item_text(rows[0])))
+	ui.add_child(tex_dialog)
 
 	array_dialog.title = "Копировать рядом"
 	array_dialog.ok_button_text = "Создать"
@@ -763,7 +787,7 @@ func _update_properties() -> void:
 	quick.visible = has
 	for spin in spins:
 		spin.editable = has
-	color_button.disabled = not (has and objects[selected].model < 0)
+	color_button.disabled = not has
 	if not has:
 		name_label.text = "Ничего не выбрано"
 		return
@@ -838,7 +862,7 @@ func _load_glb(path: String) -> Node3D:
 
 
 func _node_key(o: Dictionary) -> String:
-	return "%d|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", "")]
+	return "%d|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false)]
 
 
 func _make_node(o: Dictionary) -> Node3D:
@@ -867,6 +891,8 @@ func _make_node(o: Dictionary) -> Node3D:
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
 			holder.add_child(mi)
+			_apply_look(holder, o)
+		holder.set_meta("look_o", o)
 	if holder.get_child_count() == 0:
 		var box := MeshInstance3D.new()
 		box.mesh = placeholder_mesh
@@ -943,6 +969,8 @@ func _load_next_model() -> void:
 		var mi := MeshInstance3D.new()
 		mi.mesh = mesh
 		holder.add_child(mi)
+		if holder.has_meta("look_o"):
+			_apply_look(holder, holder.get_meta("look_o"))
 		if holder.has_meta("bounds"):
 			holder.remove_meta("bounds")
 	waiting.erase(model)
@@ -1442,7 +1470,7 @@ func _is_glb() -> bool:
 
 ## Накладывает цвет и текстуру на копии мешей, чтобы не менять другие объекты.
 func _apply_look(holder: Node3D, o: Dictionary) -> void:
-	if not o.has("color") and not o.has("texture"):
+	if not (o.has("color") or o.has("texture") or o.has("gtex") or o.get("flat", false)):
 		return
 	var texture: ImageTexture = null
 	if o.has("texture"):
@@ -1450,6 +1478,10 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 		if img:
 			img.generate_mipmaps()
 			texture = ImageTexture.create_from_image(img)
+	elif o.has("gtex"):
+		var found: Array = assets._find_texture("", o.gtex)
+		if not found.is_empty():
+			texture = found[0]
 	for mi in _meshes_of(holder):
 		var mesh: Mesh = mi.mesh.duplicate()
 		for i in mesh.get_surface_count():
@@ -1459,6 +1491,8 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 				m.albedo_color = Color.html(o.color)
 			if texture:
 				m.albedo_texture = texture
+			if o.get("flat", false):
+				m.vertex_color_use_as_albedo = false
 			mesh.surface_set_material(i, m)
 		mi.mesh = mesh
 
@@ -1469,37 +1503,101 @@ func _refresh_selected() -> void:
 	_refresh_selection()
 
 
+func _look_targets() -> Array:
+	return picked.duplicate() if selected >= 0 else []
+
+
 func _apply_color() -> void:
-	if selected < 0 or objects[selected].model >= 0:
+	if selected < 0:
 		return
 	var value := color_button.color.to_html(false)
 	if value == objects[selected].get("color", "ffffff"):
 		return
 	_remember()
-	objects[selected]["color"] = value
-	_refresh_selected()
+	for i in _look_targets():
+		objects[i]["color"] = value
+	_refresh_looks()
+
+
+func _refresh_looks() -> void:
+	for i in _look_targets():
+		nodes[i].queue_free()
+		nodes[i] = _make_node(objects[i])
+	_refresh_selection()
+
+
+func _need_selection() -> bool:
+	if selected < 0:
+		_say("Сначала выберите объект (или несколько)")
+		return false
+	return true
 
 
 func _ask_texture() -> void:
-	if _is_glb():
+	if _need_selection():
 		_ask_file(false, ["*.png,*.jpg,*.jpeg"], _set_texture)
 
 
 func _set_texture(path: String) -> void:
-	if not _is_glb():
+	if not _need_selection():
 		return
 	_remember()
-	objects[selected]["texture"] = path
-	_refresh_selected()
+	for i in _look_targets():
+		objects[i]["texture"] = path
+		objects[i].erase("gtex")
+	_refresh_looks()
+	_say("Текстура залита на выбранное: %d" % picked.size())
+
+
+func _set_game_texture(tex_name: String) -> void:
+	if not _need_selection():
+		return
+	_remember()
+	for i in _look_targets():
+		objects[i]["gtex"] = tex_name
+		objects[i].erase("texture")
+	_refresh_looks()
+	_say("Текстура %s залита на выбранное: %d" % [tex_name, picked.size()])
+
+
+func _flat_colors() -> void:
+	if not _need_selection():
+		return
+	_remember()
+	for i in _look_targets():
+		objects[i]["flat"] = true
+	_refresh_looks()
+	_say("Запечённые цвета убраны у выбранного")
+
+
+func _show_texture_list() -> void:
+	if not _need_selection():
+		return
+	touches.clear()
+	tex_dialog.popup_centered(Vector2i(640, 560))
+	_fill_textures()
+
+
+func _fill_textures() -> void:
+	tex_list.clear()
+	var query := tex_search.text.strip_edges().to_lower()
+	for tex_name in assets.texture_names():
+		if query == "" or tex_name.contains(query):
+			tex_list.add_item(tex_name)
+			if tex_list.item_count >= 300:
+				break
 
 
 func _clear_look() -> void:
-	if not _is_glb():
+	if not _need_selection():
 		return
 	_remember()
-	objects[selected].erase("color")
-	objects[selected].erase("texture")
-	_refresh_selected()
+	for i in _look_targets():
+		objects[i].erase("color")
+		objects[i].erase("texture")
+		objects[i].erase("gtex")
+		objects[i].erase("flat")
+	_refresh_looks()
 
 
 # ---------- файлы ----------

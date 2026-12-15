@@ -522,6 +522,15 @@ func _find_texture(txd: String, tex_name: String) -> Array:
 	return []
 
 
+## Названия всех текстур из подключённых txd.
+func texture_names() -> Array:
+	if _tex_index == null:
+		_build_texture_index()
+	var out: Array = _tex_index.keys()
+	out.sort()
+	return out
+
+
 ## Читает из каждого txd только названия, не загружая картинки.
 func _build_texture_index() -> void:
 	_tex_index = {}
