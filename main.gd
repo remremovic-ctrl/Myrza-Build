@@ -2231,7 +2231,7 @@ func _show_slots() -> void:
 			var image := Image.load_from_file(thumb)
 			if image:
 				icon = ImageTexture.create_from_image(image)
-		var index := slots_list.add_item("%s\n%d объектов · %s" % [row.name, int(row.count), str(row.time).replace("T", " ")], icon)
+		var index := slots_list.add_item("%s   |   %d объектов   |   %s" % [row.name, int(row.count), str(row.time).replace("T", " ")], icon)
 		slot_ids.append(row.id)
 		slots_list.set_item_metadata(index, row.id)
 	if slot_ids.is_empty():
