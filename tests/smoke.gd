@@ -219,6 +219,18 @@ func _run() -> void:
 	if not main.flying == false or moved < 1.0 or main.camera.global_position.distance_to(fly_from) < 1.0:
 		_fail("fly: moved %f" % moved)
 		return
+	main.objects.append(main.objects[0].duplicate(true))
+	main.autosave_needed = true
+	main._notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+	var saved := FileAccess.get_file_as_string("user://autosave.json")
+	if not saved.contains("objects") or FileAccess.file_exists("user://autosave.json.tmp"):
+		_fail("autosave on focus out")
+		return
+	main.target = Vector3(1234, 0, -987)
+	main._update_camera()
+	if absf(main.grid.position.x - 1200.0) > 1.0:
+		_fail("grid does not follow")
+		return
 	print("SMOKE OK")
 	quit(0)
 

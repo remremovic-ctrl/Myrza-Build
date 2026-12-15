@@ -125,7 +125,7 @@ func _ready() -> void:
 	_build_ui()
 	_update_camera()
 	var timer := Timer.new()
-	timer.wait_time = 60.0
+	timer.wait_time = 5.0
 	timer.autostart = true
 	timer.timeout.connect(_autosave)
 	add_child(timer)
@@ -168,8 +168,10 @@ func _ready() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		_remember_session()
 		_unless_dirty("Выйти без сохранения?", func(): get_tree().quit())
-	elif what == NOTIFICATION_APPLICATION_PAUSED:
+	elif what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_APPLICATION_FOCUS_OUT \
+			or what == NOTIFICATION_WM_CLOSE_REQUEST:
 		_remember_session()
 
 
@@ -1506,7 +1508,7 @@ func _reset_document() -> void:
 	history.clear()
 	future.clear()
 	dirty = false
-	autosave_needed = false
+	autosave_needed = not objects.is_empty()
 	selected = -1
 	_rebuild()
 
@@ -1744,7 +1746,7 @@ func _reopen_last(config: ConfigFile) -> void:
 		return
 	_set_config("restoring", true)
 	_restore()
-	get_tree().create_timer(15.0).timeout.connect(_set_config.bind("restoring", false))
+	get_tree().create_timer(4.0).timeout.connect(_set_config.bind("restoring", false))
 
 
 ## Запоминает карту и камеру. Пустой сценой прошлую работу не затирает.
@@ -1790,9 +1792,12 @@ func _scene_json() -> String:
 func _autosave() -> void:
 	if not autosave_needed:
 		return
-	var f := FileAccess.open(AUTOSAVE, FileAccess.WRITE)
+	var tmp := AUTOSAVE + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f:
 		f.store_string(_scene_json())
+		f.close()
+		DirAccess.rename_absolute(tmp, AUTOSAVE)
 		autosave_needed = false
 
 
@@ -1976,7 +1981,7 @@ func _update_camera() -> void:
 	var rotation_basis := Basis.from_euler(Vector3(pitch, yaw, 0), EULER_ORDER_YXZ)
 	camera.transform = Transform3D(rotation_basis, target + rotation_basis.z * distance)
 	camera.size = distance * 0.9
-	grid.position = Vector3(0, snappedf(target.y, 1.0), 0)
+	grid.position = Vector3(snappedf(target.x, 100.0), snappedf(target.y, 1.0), snappedf(target.z, 100.0))
 	# Дальние объекты не рисуются, но при отдалении дальность растёт.
 	camera.far = maxf(draw_distance, distance * 1.6 + 300.0)
 	_update_gizmo()
