@@ -1628,7 +1628,11 @@ func _unpack(path: String) -> void:
 		_set_config("zips", assets.zips)
 	_say("Подключаю модели...")
 	await get_tree().process_frame
-	assets.merge_imports()
+	var worker := Thread.new()
+	worker.start(assets.merge_imports)
+	while worker.is_alive():
+		await get_tree().create_timer(0.1).timeout
+	worker.wait_to_finish()
 	# Из нескольких файлов берём тот, где больше всего объектов.
 	var best := ""
 	var best_count := 0
@@ -2128,18 +2132,18 @@ func _unhandled_input(event: InputEvent) -> void:
 				press_timer.stop()
 				if long_fired:
 					return
-				if fingers_max == 1 and moved < 12.0:
+				if fingers_max == 1 and moved < 24.0:
 					_tap(event.position)
 	elif event is InputEventScreenDrag and touches.has(event.index):
 		moved += event.relative.length()
-		if moved >= 12.0:
+		if moved >= 24.0:
 			press_timer.stop()
 		if touches.size() == 1:
 			if fingers_max > 1 or drag_kind == "camera":
 				yaw -= event.relative.x * 0.006
 				pitch = clampf(pitch - event.relative.y * 0.006, -1.55, 1.55)
 				_update_camera()
-			elif moved >= 12.0:
+			elif moved >= 24.0:
 				_drag(event.position)
 		elif touches.size() == 2:
 			var other := Vector2.ZERO
@@ -2260,6 +2264,21 @@ func _object_at(screen: Vector2) -> int:
 		if d >= 0.0 and d < best_distance:
 			best_distance = d
 			best = i
+	if best >= 0:
+		return best
+	# Палец не попал точно: берём ближайший объект в радиусе ~40 px.
+	var near := 40.0
+	for i in nodes.size():
+		var node: Node3D = nodes[i]
+		if not node.visible:
+			continue
+		var centre := node.global_transform * _bounds(node).get_center()
+		if camera.is_position_behind(centre):
+			continue
+		var d := camera.unproject_position(centre).distance_to(screen)
+		if d < near:
+			near = d
+			best = i
 	return best
 
 
@@ -2279,7 +2298,7 @@ func _tap(screen: Vector2) -> void:
 
 ## Долгое нажатие: по объекту - добавить в выделение, по пустому месту - меню.
 func _on_long_press() -> void:
-	if touches.size() != 1 or fingers_max != 1 or moved >= 12.0:
+	if touches.size() != 1 or fingers_max != 1 or moved >= 24.0:
 		return
 	long_fired = true
 	drag_kind = "camera"

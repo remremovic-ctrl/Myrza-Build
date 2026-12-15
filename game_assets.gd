@@ -71,9 +71,6 @@ func _scan_packs(path: String, depth: int) -> void:
 ## Свои модели SA-MP/CRMP: AddSimpleModel(мир, основа, новый_id, "a.dff", "a.txd").
 func _read_simple_models(path: String) -> void:
 	var text := FileAccess.get_file_as_bytes(path)
-	for i in text.size():
-		if text[i] > 127:
-			text[i] = 63
 	var pattern := RegEx.new()
 	pattern.compile("AddSimpleModel(?:Timed)?\\s*\\(\\s*-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*(-?\\d+)\\s*,\\s*\"([^\"]+)\"\\s*,\\s*\"([^\"]+)\"")
 	for found in pattern.search_all(text.get_string_from_ascii()):
@@ -122,9 +119,6 @@ static func text_rows(path: String, count: int) -> Array:
 		return out
 	# Текст может быть в CP1251: нужные строки состоят только из ASCII.
 	var bytes := f.get_buffer(f.get_length())
-	for i in bytes.size():
-		if bytes[i] > 127:
-			bytes[i] = 63
 	for line in bytes.get_string_from_ascii().split("\n"):
 		var parts := line.strip_edges().split(",")
 		if parts.size() != count:
