@@ -1551,10 +1551,13 @@ func _unpack(path: String) -> void:
 	var models: Array = []
 	var placed: Array = []
 	var has_game := false
-	var model_count := 0
+	var kinds := {}
+	var samples := PackedStringArray()
 	var started := Time.get_ticks_msec()
 	var shown := started
-	for i in entries.size():
+	var i := -1
+	while i + 1 < entries.size():   # вложенные архивы дописываются в конец
+		i += 1
 		if Time.get_ticks_msec() - shown > 200:
 			var left := int((Time.get_ticks_msec() - started) / 1000.0 * (entries.size() - i) / maxi(i, 1))
 			_say("%s: %d из %d, осталось около %d с" % ["Открываю" if cached else "Распаковываю", i, entries.size(), left])
@@ -1566,14 +1569,20 @@ func _unpack(path: String) -> void:
 		if inner.contains("..") or inner.is_absolute_path():
 			continue
 		var out := folder.path_join(inner)
+		kinds[extension] = kinds.get(extension, 0) + 1
+		if samples.size() < 8:
+			samples.append(inner.get_file())
 		if extension == "dff" or extension == "glb":
 			models.append(out)
-			model_count += 1
 		if not (cached and FileAccess.file_exists(out)):
 			DirAccess.make_dir_recursive_absolute(out.get_base_dir())
 			if not _extract(e, out):
 				_say("Не удалось записать " + inner.get_file() + ". Проверьте свободное место.")
 				return
+		if extension == "zip":
+			for nested in GameAssets.zip_entries(out):
+				nested[6] = inner.get_basename().path_join(nested[6])
+				entries.append(nested)
 		if extension in ["pwn", "map", "inc"]:
 			maps.append(out)
 		elif extension in ["txt", "ipl"]:
@@ -1618,8 +1627,22 @@ func _unpack(path: String) -> void:
 	if fits > 0:
 		_say("Подставлено моделей в открытую карту: %d" % fits)
 		return
+	# Считаем и модели, лежащие внутри .img.
+	var found := 0
+	for file_name in assets.files:
+		if file_name.ends_with(".dff") and str(assets.files[file_name][0]).begins_with(folder + "/"):
+			found += 1
+	if found == 0 and models.is_empty():
+		var parts := PackedStringArray()
+		for kind in kinds:
+			parts.append("%s: %d" % [kind if kind != "" else "без расширения", kinds[kind]])
+		touches.clear()
+		report_dialog.dialog_text = "В архиве %s нет ни моделей, ни карты.\n\nФайлы по типам: %s\n\nНапример: %s" % [path.get_file(), ", ".join(parts), ", ".join(samples)]
+		report_dialog.popup_centered(Vector2i(760, 480))
+		_say("В архиве нет моделей и карты")
+		return
 	if has_game or models.size() > 50 or models.is_empty():
-		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть»." % model_count)
+		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть»." % found)
 		return
 	# Маленький набор моделей без карты: ставим их в сцену.
 	var list: Array = []

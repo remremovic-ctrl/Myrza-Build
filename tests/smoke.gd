@@ -131,6 +131,26 @@ func _run() -> void:
 	if assets._find_texture("no_such_txd", "wall").is_empty():
 		_fail("texture index")
 		return
+	# Вложенный архив.
+	var inner := ZIPPacker.new()
+	inner.open("user://inner.zip")
+	inner.start_file("m.map")
+	inner.write_file("<map><object id=\"a\" model=\"7\" posX=\"0\" posY=\"0\" posZ=\"0\" rotX=\"0\" rotY=\"0\" rotZ=\"0\"/></map>".to_utf8_buffer())
+	inner.close_file()
+	inner.close()
+	var outer := ZIPPacker.new()
+	outer.open("user://outer.zip")
+	outer.start_file("inner.zip")
+	outer.write_file(FileAccess.get_file_as_bytes("user://inner.zip"))
+	outer.close_file()
+	outer.close()
+	main._new_map()
+	main._import_zip("user://outer.zip")
+	for i in 60:
+		await process_frame
+	if main.objects.size() != 1 or main.objects[0].model != 7:
+		_fail("nested zip: %d" % main.objects.size())
+		return
 	# Экспорт GLB и повторное чтение.
 	main._export_map("user://test.glb")
 	await process_frame
