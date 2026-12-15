@@ -22,6 +22,7 @@ func scan(folder: String) -> String:
 	_textures.clear()
 	_scan_dir(folder, 0)
 	_scan_packs(IMPORTS, 0)
+	_read_cols()
 	_numbered_models()
 	return "Моделей в IDE: %d, файлов DFF/TXD: %d" % [defs.size(), files.size()]
 
@@ -32,6 +33,7 @@ func merge_imports() -> void:
 	_meshes.clear()
 	_textures.clear()
 	_scan_packs(IMPORTS, 0)
+	_read_cols()
 	_numbered_models()
 
 
@@ -48,7 +50,7 @@ func _scan_packs(path: String, depth: int) -> void:
 				_read_img(full)
 			"ide":
 				_read_ide(full)
-			"dff", "txd":
+			"dff", "txd", "col":
 				files[file.to_lower()] = [full, 0, -1]
 			"txt", "dat", "cfg", "ini":
 				for row in text_rows(full, 5):
@@ -70,6 +72,29 @@ func _read_simple_models(path: String) -> void:
 		var dff: String = found.get_string(2).get_file().get_basename().to_lower()
 		var txd: String = found.get_string(3).get_file().get_basename().to_lower()
 		defs[found.get_string(1).to_int()] = [dff, txd]
+
+
+## В .col у каждой модели записаны имя и номер. Номер, общий для разных
+## моделей, это заглушка - такие пропускаем. Описания из .ide и .txt главнее.
+func _read_cols() -> void:
+	var names := {}
+	for file_name in files:
+		if not file_name.ends_with(".col"):
+			continue
+		var b := _bytes(file_name)
+		var p := 0
+		while p + 32 <= b.size() and b.slice(p, p + 3).get_string_from_ascii() == "COL":
+			var id := b.decode_u16(p + 30)
+			var model_name := _cstr(b, p + 8, 22).to_lower()
+			if not names.has(id):
+				names[id] = {}
+			names[id][model_name] = true
+			p += 8 + b.decode_u32(p + 4)
+	for id in names:
+		if id > 0 and names[id].size() == 1 and not defs.has(id):
+			var model_name: String = names[id].keys()[0]
+			if files.has(model_name + ".dff"):
+				defs[id] = [model_name, model_name]
 
 
 ## Модели, названные прямо номером (4040.dff), не требуют описания.

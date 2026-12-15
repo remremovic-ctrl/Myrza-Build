@@ -1561,7 +1561,7 @@ func _unpack(path: String) -> void:
 		var e: Array = entries[i]
 		var inner: String = e[6].replace("\\", "/")
 		var extension := inner.get_extension().to_lower()
-		if inner.contains("..") or inner.is_absolute_path() or extension == "col":
+		if inner.contains("..") or inner.is_absolute_path():
 			continue
 		var out := folder.path_join(inner)
 		if extension == "dff" or extension == "glb":

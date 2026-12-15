@@ -69,7 +69,23 @@ func _run() -> void:
 	var numbered := FileAccess.open("user://imports/own/4040.dff", FileAccess.WRITE)
 	numbered.store_8(0)
 	numbered.close()
+	var col := "COL3".to_ascii_buffer()
+	col.resize(32)
+	col.encode_u32(4, 24)
+	var col_name := "mn_col".to_ascii_buffer()
+	for i in col_name.size():
+		col[8 + i] = col_name[i]
+	col.encode_u16(30, 5555)
+	var col_file := FileAccess.open("user://imports/own/pack.col", FileAccess.WRITE)
+	col_file.store_buffer(col)
+	col_file.close()
+	var col_model := FileAccess.open("user://imports/own/mn_col.dff", FileAccess.WRITE)
+	col_model.store_8(0)
+	col_model.close()
 	assets.merge_imports()
+	if assets.defs.get(5555) != ["mn_col", "mn_col"]:
+		_fail("col: %s" % str(assets.defs.get(5555)))
+		return
 	if assets.defs.get(-1000) != ["house", "house"] or assets.defs.get(4040) != ["4040", "4040"]:
 		_fail("own models: %s %s" % [str(assets.defs.get(-1000)), str(assets.defs.get(4040))])
 		return
