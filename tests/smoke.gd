@@ -131,6 +131,14 @@ func _run() -> void:
 	if assets._find_texture("no_such_txd", "wall").is_empty():
 		_fail("texture index")
 		return
+	# Экспорт GLB и повторное чтение.
+	main._export_map("user://test.glb")
+	await process_frame
+	var back = main._load_glb("user://test.glb")
+	if back == null or main._meshes_of(back).is_empty():
+		_fail("glb export")
+		return
+	back.free()
 	# Вложенный архив.
 	var inner := ZIPPacker.new()
 	inner.open("user://inner.zip")
@@ -151,14 +159,6 @@ func _run() -> void:
 	if main.objects.size() != 1 or main.objects[0].model != 7:
 		_fail("nested zip: %d" % main.objects.size())
 		return
-	# Экспорт GLB и повторное чтение.
-	main._export_map("user://test.glb")
-	await process_frame
-	var back = main._load_glb("user://test.glb")
-	if back == null or main._meshes_of(back).is_empty():
-		_fail("glb export")
-		return
-	back.free()
 	# Большая карта: открыть, выделить всё, подвинуть пальцем, отменить.
 	var lines := PackedStringArray()
 	for i in 3000:
