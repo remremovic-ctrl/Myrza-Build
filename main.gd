@@ -32,6 +32,11 @@ var repeat_action := Callable()
 var placeholder_mesh := BoxMesh.new()
 var pending: Array = []     # модели, которые ещё читаются
 var pending_total := 0
+var waiting := {}           # модель -> узлы, которые ждут её
+var load_radius := 250.0    # модели грузятся только в этом радиусе от камеры
+var stream_dirty := false
+var stream_center := Vector3.ZERO
+var stream_reach := 0.0
 var importing := false
 var snap_button: Button
 var tool_mode: int = Tool.MOVE
@@ -113,6 +118,7 @@ func _ready() -> void:
 		ui_scale = config.get_value("main", "ui_scale", 1.0)
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
+		load_radius = config.get_value("main", "load_radius", 250.0)
 		assets.max_texture = config.get_value("main", "texture_limit", 16384)
 		_update_camera()
 		get_window().content_scale_factor = ui_scale
@@ -318,6 +324,7 @@ func _build_ui() -> void:
 		["Вся карта", _view_all],
 		["Скорость перемещения", _cycle_speed],
 		["Дальность прорисовки", _cycle_distance],
+		["Радиус загрузки моделей", _cycle_radius],
 		["Качество текстур", _cycle_textures],
 		["Перейти к координатам...", _open_goto],
 		[],
@@ -794,9 +801,8 @@ func _make_node(o: Dictionary) -> Node3D:
 		var mesh: ArrayMesh = null
 		if assets.is_ready(o.model):
 			mesh = assets.get_mesh(o.model)
-		elif not pending.has(o.model):
-			pending.append(o.model)
-			pending_total += 1
+		else:
+			stream_dirty = true
 		if mesh:
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
@@ -817,19 +823,48 @@ func _make_node(o: Dictionary) -> Node3D:
 	return holder
 
 
-## Читает модели понемногу, чтобы приложение не зависало.
+## Радиус растёт при отдалении, но не больше чем втрое: вся карта сразу не грузится.
+func _reach() -> float:
+	return minf(maxf(load_radius, distance * 1.2), load_radius * 3.0)
+
+
+## Очередь: только модели рядом с камерой, ближние первыми.
+func _queue_models(reach: float) -> void:
+	stream_dirty = false
+	stream_center = target
+	stream_reach = reach
+	waiting = {}
+	var nearest := {}
+	for i in mini(objects.size(), nodes.size()):
+		var model: int = objects[i].model
+		if model < 0 or assets.is_ready(model):
+			continue
+		var node: Node3D = nodes[i]
+		var d := Vector2(node.position.x - target.x, node.position.z - target.z).length()
+		if not waiting.has(model):
+			waiting[model] = []
+			nearest[model] = d
+		waiting[model].append(node)
+		nearest[model] = minf(nearest[model], d)
+	pending = waiting.keys().filter(func(m): return nearest[m] <= reach)
+	pending.sort_custom(func(x, y): return nearest[x] < nearest[y])
+	pending_total = pending.size()
+
+
 func _process(_delta: float) -> void:
+	var reach := _reach()
+	if stream_dirty or target.distance_to(stream_center) > stream_reach * 0.25 or reach > stream_reach * 1.25:
+		_queue_models(reach)
 	if pending.is_empty():
 		return
 	var started := Time.get_ticks_msec()
-	while not pending.is_empty() and Time.get_ticks_msec() - started < 30:
+	while not pending.is_empty() and Time.get_ticks_msec() - started < 60:
 		_load_next_model()
 	if pending.is_empty():
-		pending_total = 0
-		_say("Модели загружены")
+		_say("Модели рядом загружены")
 		_update_markers()
 	else:
-		_say("Загружаю модели: %d из %d. Можно уже работать." % [pending_total - pending.size(), pending_total])
+		_say("Модели рядом: %d из %d. Можно уже работать." % [pending_total - pending.size(), pending_total])
 
 
 func _load_next_model() -> void:
@@ -837,10 +872,9 @@ func _load_next_model() -> void:
 	var mesh := assets.get_mesh(model)
 	if mesh == null:
 		return
-	for i in mini(objects.size(), nodes.size()):
-		if objects[i].model != model:
+	for holder in waiting.get(model, []):
+		if not is_instance_valid(holder):
 			continue
-		var holder: Node3D = nodes[i]
 		for child in holder.get_children():
 			holder.remove_child(child)
 			child.queue_free()
@@ -849,12 +883,15 @@ func _load_next_model() -> void:
 		holder.add_child(mi)
 		if holder.has_meta("bounds"):
 			holder.remove_meta("bounds")
+	waiting.erase(model)
 
 
+## Перед экспортом нужны все модели карты.
 func _finish_loading() -> void:
+	_queue_models(INF)
 	while not pending.is_empty():
 		_load_next_model()
-	pending_total = 0
+	stream_dirty = true
 
 
 func _place(node: Node3D, o: Dictionary) -> void:
@@ -1753,6 +1790,13 @@ func _cycle_distance() -> void:
 	_set_config("draw_distance", draw_distance)
 	_update_camera()
 	_say("Дальность прорисовки: %d м" % int(draw_distance))
+
+
+func _cycle_radius() -> void:
+	load_radius = _next([120.0, 250.0, 600.0, 100000.0], load_radius)
+	_set_config("load_radius", load_radius)
+	stream_dirty = true
+	_say("Модели грузятся: вся карта (долго)" if load_radius > 10000.0 else "Модели грузятся в радиусе %d м" % int(load_radius))
 
 
 func _cycle_textures() -> void:

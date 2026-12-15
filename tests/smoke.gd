@@ -99,6 +99,18 @@ func _run() -> void:
 	if is_equal_approx(main.objects[0].pos.x, x) and is_equal_approx(main.objects[0].pos.z, 3.0):
 		_fail("buttons")
 		return
+	# Грузятся только модели рядом с камерой.
+	main._new_map()
+	main.assets.defs[30001] = ["near", "near"]
+	main.assets.defs[30002] = ["far", "far"]
+	main._append({"model": 30001, "pos": Vector3(10, 0, 0), "rot": Vector3.ZERO, "src": -1})
+	main._append({"model": 30002, "pos": Vector3(3000, 0, 0), "rot": Vector3.ZERO, "src": -1})
+	main.target = Vector3.ZERO
+	main.distance = 40.0
+	main._queue_models(main._reach())
+	if main.pending != [30001]:
+		_fail("streaming queue: %s" % str(main.pending))
+		return
 	print("big map, ms: ", Time.get_ticks_msec() - started)
 	print("SMOKE OK")
 	quit(0)
