@@ -1555,15 +1555,15 @@ func _unpack(path: String) -> void:
 	var samples := PackedStringArray()
 	var started := Time.get_ticks_msec()
 	var shown := started
-	var i := -1
-	while i + 1 < entries.size():   # вложенные архивы дописываются в конец
-		i += 1
+	var number := -1
+	while number + 1 < entries.size():   # вложенные архивы дописываются в конец
+		number += 1
 		if Time.get_ticks_msec() - shown > 200:
-			var left := int((Time.get_ticks_msec() - started) / 1000.0 * (entries.size() - i) / maxi(i, 1))
-			_say("%s: %d из %d, осталось около %d с" % ["Открываю" if cached else "Распаковываю", i, entries.size(), left])
+			var left := int((Time.get_ticks_msec() - started) / 1000.0 * (entries.size() - number) / maxi(number, 1))
+			_say("%s: %d из %d, осталось около %d с" % ["Открываю" if cached else "Распаковываю", number, entries.size(), left])
 			await get_tree().process_frame
 			shown = Time.get_ticks_msec()
-		var e: Array = entries[i]
+		var e: Array = entries[number]
 		var inner: String = e[6].replace("\\", "/")
 		var extension := inner.get_extension().to_lower()
 		if inner.contains("..") or inner.is_absolute_path():

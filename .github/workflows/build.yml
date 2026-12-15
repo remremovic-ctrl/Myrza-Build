@@ -19,6 +19,7 @@ jobs:
           cp -r /root/.config/godot ~/.config/
 
       - name: Check scripts
+        timeout-minutes: 3
         shell: bash
         run: |
           godot --headless --import 2>&1 | tee check.log
