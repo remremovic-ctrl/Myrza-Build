@@ -294,6 +294,49 @@ func _run() -> void:
 	if road_samples.size() < 15 or road_samples[0][1].distance_to(Vector3(0, 0, -1)) > 0.05:
 		_fail("road samples %d" % road_samples.size())
 		return
+	# Дорога: прямой кусок 20x10 вдоль X тянется по кривой.
+	var strip := ArrayMesh.new()
+	var sa := []
+	sa.resize(Mesh.ARRAY_MAX)
+	sa[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(0, 0, -5), Vector3(20, 0, -5), Vector3(20, 0, 5), Vector3(0, 0, -5), Vector3(20, 0, 5), Vector3(0, 0, 5)])
+	sa[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 0), Vector2(1, 1), Vector2(0, 1)])
+	var template := [{"arrays": sa, "mat": null, "xf": Transform3D.IDENTITY}]
+	var style := {"axis": 0, "flip": false, "a0": 0.0, "a1": 20.0, "cc": 0.0, "yref": 0.0, "sc": 1.0, "as": 1.0}
+	var bent: ArrayMesh = main._road_mesh_bent(style, main._road_samples(road_test), template, Vector3.ZERO)
+	var bent_faces := bent.get_faces()
+	if bent.get_surface_count() != 1 or bent_faces.size() < 300:
+		_fail("road bent faces %d" % bent_faces.size())
+		return
+	var up := 0
+	for k in range(0, bent_faces.size() - 2, 3):
+		var n := (bent_faces[k + 1] - bent_faces[k]).cross(bent_faces[k + 2] - bent_faces[k])
+		if n.y < 0.0:
+			up += 1
+	if up != 0 and up != bent_faces.size() / 3:
+		_fail("road winding mixed")
+		return
+	# Скачать объект и вернуть обновлённым: позиция та же.
+	var pick_index: int = main.nodes.size() - 2
+	main._select(pick_index)
+	var pos_before: Vector3 = main.objects[pick_index].pos
+	var count_obj: int = main.objects.size()
+	main._download_picked("user://dl_test.zip")
+	if not FileAccess.file_exists("user://dl_test.zip"):
+		_fail("download zip")
+		return
+	main._select(pick_index)
+	main._replace_from_file("user://dl_test.zip")
+	if main.objects.size() != count_obj or main.objects.back().model != -1 or main.objects.back().pos.distance_to(pos_before) > 0.01:
+		_fail("replace object")
+		return
+	main._select(main.objects.size() - 1)
+	main._copy_look()
+	main._unify_look()
+	if main.objects.back().get("flat", false) != true and main._dominant_texture(main.objects.size() - 1) != "":
+		_fail("unify")
+		return
+	main._toggle_flat_all()
+	main._toggle_flat_all()
 	main.current_slot = ""
 	main._autosave(true)
 	if main._slot_index().is_empty() or not FileAccess.file_exists("user://slots/index.json"):

@@ -106,6 +106,8 @@ var side_panel := PanelContainer.new()
 var name_label := Label.new()
 var color_button := ColorPickerButton.new()
 var collision_mode := 1
+var flat_all := false
+var look_clip := {}
 var eyedrop := false
 var eyedrop_part := false
 var paint_mode := false
@@ -164,6 +166,7 @@ func _ready() -> void:
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
 		collision_mode = config.get_value("main", "collision", 1)
+		flat_all = config.get_value("main", "flat_all", false)
 		load_radius = config.get_value("main", "load_radius", 250.0)
 		assets.zips = config.get_value("main", "zips", [])
 		assets.max_texture = config.get_value("main", "texture_limit", 16384)
@@ -405,6 +408,9 @@ func _build_ui() -> void:
 		["Приставить сверху", _attach.bind(Vector3(0, 0, 1))],
 		["Заменить модель...", _open_replace],
 		[],
+		["Скачать выбранное в ZIP (править и вернуть)...", func(): _ask_file(true, ["*.zip"], _download_picked)],
+		["Заменить выбранное обновлённым (ZIP/GLB)...", func(): _ask_file(false, ["*.zip*,*.glb"], _replace_from_file)],
+		[],
 		["Скрыть", _hide],
 		["Показать всё", _show_all],
 		[],
@@ -412,6 +418,10 @@ func _build_ui() -> void:
 		["Выровнять по сетке", _align],
 		["Посадить на землю", _to_ground],
 		[],
+		["Земля/дороги: выделить с такой же текстурой", _select_same_texture],
+		["Земля/дороги: выровнять выделенное (одна текстура, без пятен)", _unify_look],
+		["Копировать вид объекта", _copy_look],
+		["Вставить вид на выделенное", _paste_look],
 		["Заливка текстуры...", _open_fill],
 		["Выбрать часть объекта (отделить кусок)...", _part_begin],
 		["Убрать запечённый цвет (тёмная земля)", _flat_colors],
@@ -431,6 +441,7 @@ func _build_ui() -> void:
 		["Качество текстур", _cycle_textures],
 		["Перейти к координатам...", _open_goto],
 		[],
+		["Ровные цвета на всей карте вкл/выкл (без пятен)", _toggle_flat_all],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
 		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
 		[],
@@ -924,7 +935,7 @@ func _load_glb(path: String) -> Node3D:
 
 
 func _node_key(o: Dictionary) -> String:
-	return "%d|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", ""))]
+	return "%d|%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")), flat_all]
 
 
 func _make_node(o: Dictionary) -> Node3D:
@@ -1603,7 +1614,8 @@ func _is_glb() -> bool:
 ## Накладывает цвет и текстуру на копии мешей, чтобы не менять другие объекты.
 func _apply_look(holder: Node3D, o: Dictionary) -> void:
 	var retex: Dictionary = o.get("retex", {})
-	if not (o.has("color") or o.has("texture") or o.has("gtex") or o.get("flat", false) or not retex.is_empty()):
+	var flat: bool = o.get("flat", false) or flat_all
+	if not (o.has("color") or o.has("texture") or o.has("gtex") or flat or not retex.is_empty()):
 		return
 	var texture: ImageTexture = null
 	if o.has("texture"):
@@ -1628,7 +1640,7 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 				var part := _texture_from_spec(retex[old.resource_name])
 				if part:
 					m.albedo_texture = part
-			if o.get("flat", false):
+			if flat:
 				m.vertex_color_use_as_albedo = false
 			mesh.surface_set_material(i, m)
 		mi.mesh = mesh
@@ -1825,6 +1837,201 @@ func _dominant_texture(index: int) -> String:
 				best_size = size
 				best = m.get_meta("code") if m.has_meta("code") else m.resource_name
 	return best
+
+
+
+# ---------- скачать объект и заменить обновлённым ----------
+
+func _picked_center() -> Vector3:
+	var box := AABB(nodes[picked[0]].global_position, Vector3.ZERO)
+	for i in picked:
+		box = box.expand(nodes[i].global_position)
+	return box.get_center()
+
+
+## Выбранное -> ZIP с model.glb и meta.json. Один объект выгружается "как есть" (без поворота и масштаба).
+func _download_picked(path: String) -> void:
+	_finish_loading()
+	if picked.is_empty():
+		_say("Сначала выделите объект")
+		return
+	if not path.to_lower().ends_with(".zip"):
+		path += ".zip"
+	var single := picked.size() == 1
+	var root := Node3D.new()
+	var meta := {"myrza_object": 1, "single": single, "count": picked.size()}
+	if single:
+		var o: Dictionary = objects[picked[0]]
+		root.add_child(_clean_copy(nodes[picked[0]], Transform3D.IDENTITY))
+		meta["pos"] = [o.pos.x, o.pos.y, o.pos.z]
+		meta["rot"] = [o.rot.x, o.rot.y, o.rot.z]
+		meta["scale"] = o.get("scale", 1.0)
+		meta["model"] = o.model
+	else:
+		var origin := _picked_center()
+		for i in picked:
+			root.add_child(_clean_copy(nodes[i], Transform3D(Basis(), -origin) * nodes[i].global_transform))
+		var gta := _to_gta(origin)
+		meta["pos"] = [gta.x, gta.y, gta.z]
+	var parts := 0
+	for c in root.get_children():
+		parts += c.get_child_count()
+	if parts == 0:
+		root.free()
+		_say("У выбранного ещё нет модели (не загрузилась). Подождите и повторите.")
+		return
+	var tmp := "user://download_tmp.glb"
+	_write_glb(root, tmp)
+	if not FileAccess.file_exists(tmp):
+		return
+	var packer := ZIPPacker.new()
+	if packer.open(path) != OK:
+		_say("Не удалось создать файл: " + path)
+		return
+	packer.start_file("model.glb")
+	packer.write_file(FileAccess.get_file_as_bytes(tmp))
+	packer.close_file()
+	packer.start_file("meta.json")
+	packer.write_file(JSON.stringify(meta).to_utf8_buffer())
+	packer.close_file()
+	var text := "Myrza Build: объект для правки.\nmodel.glb: откройте в Blender, меняйте как хотите (положение модели в 0,0,0 не двигайте).\nmeta.json: координаты объекта на карте, не удаляйте.\nПотом в приложении: выделите объект, Объект > Заменить выбранное обновлённым.\n"
+	packer.start_file("README.txt")
+	packer.write_file(text.to_utf8_buffer())
+	packer.close_file()
+	packer.close()
+	DirAccess.remove_absolute(tmp)
+	_say("Объект скачан: %s. Измените model.glb и верните через «Заменить выбранное обновлённым»." % path)
+
+
+func _replace_from_file(path: String) -> void:
+	var meta := {}
+	var glb := ""
+	DirAccess.make_dir_recursive_absolute("user://objects")
+	var target := "user://objects/obj_%d.glb" % Time.get_ticks_msec()
+	var kind := path.get_extension().to_lower()
+	if kind.begins_with("zip"):
+		for e in GameAssets.zip_entries(path):
+			var inner: String = str(e[6]).replace("\\", "/")
+			if inner.get_file() == "meta.json":
+				var parsed = JSON.parse_string(GameAssets.zip_read(e).get_string_from_utf8())
+				if parsed is Dictionary:
+					meta = parsed
+			elif inner.get_extension().to_lower() == "glb" and glb == "":
+				if _extract(e, target):
+					glb = target
+	elif kind == "glb":
+		if DirAccess.copy_absolute(path, target) == OK:
+			glb = target
+	if glb == "":
+		_say("В файле нет GLB-модели")
+		return
+	var o := {"model": -1, "glb": glb, "src": -1, "scale": 1.0, "rot": Vector3.ZERO, "pos": _to_gta(_spawn_point())}
+	if not picked.is_empty():
+		o.pos = _to_gta(_picked_center())
+		if picked.size() == 1:
+			var old: Dictionary = objects[picked[0]]
+			o.pos = old.pos
+			o.rot = old.rot
+			o.scale = old.get("scale", 1.0)
+	if meta.has("pos"):
+		o.pos = Vector3(meta.pos[0], meta.pos[1], meta.pos[2])
+		if meta.get("single", false):
+			o.rot = Vector3(meta.rot[0], meta.rot[1], meta.rot[2])
+			o.scale = float(meta.get("scale", 1.0))
+	_remember()
+	var removed := picked.size()
+	var order: Array = picked.duplicate()
+	order.sort()
+	order.reverse()
+	for i in order:
+		objects.remove_at(i)
+		nodes[i].queue_free()
+		nodes.remove_at(i)
+	picked = []
+	objects.append(o)
+	nodes.append(_make_node(o))
+	selected = objects.size() - 1
+	_refresh_outliner()
+	_select(selected)
+	_say("Объект заменён на том же месте (убрано старых: %d). Вернуть: ↶" % removed)
+
+
+# ---------- земля и дороги: выровнять вид ----------
+
+func _select_same_texture() -> void:
+	if not _need_selection():
+		return
+	var code := _dominant_texture(selected)
+	if code == "":
+		_say("У этого объекта нет текстуры из игры")
+		return
+	for i in objects.size():
+		if not picked.has(i) and nodes[i].visible and _dominant_texture(i) == code:
+			picked.append(i)
+	_refresh_selection()
+	_say("Выделено с текстурой «%s»: %d. Дальше: «выровнять выделенное»." % [code.split("|")[0], picked.size()])
+
+
+func _unify_look() -> void:
+	if not _need_selection():
+		return
+	var votes := {}
+	for i in picked:
+		var code := _dominant_texture(i)
+		if code != "":
+			votes[code] = votes.get(code, 0) + 1
+	if votes.is_empty():
+		_say("У выделенного нет текстур из игры")
+		return
+	var best := ""
+	for code in votes:
+		if best == "" or votes[code] > votes[best]:
+			best = code
+	_remember()
+	for i in picked:
+		objects[i]["gtex"] = best
+		objects[i]["flat"] = true
+		for field in ["color", "texture", "retex"]:
+			objects[i].erase(field)
+	_refresh_looks()
+	_say("Все %d стали одинаковыми: «%s», без запечённых пятен" % [picked.size(), best.split("|")[0]])
+
+
+func _copy_look() -> void:
+	if not _need_selection():
+		return
+	var o: Dictionary = objects[selected]
+	look_clip = {"gtex": _dominant_texture(selected), "flat": o.get("flat", false) or flat_all, "color": o.get("color", "")}
+	_say("Вид запомнен. Выделите другие объекты и нажмите «Вставить вид».")
+
+
+func _paste_look() -> void:
+	if look_clip.is_empty():
+		_say("Сначала «Копировать вид объекта»")
+		return
+	if not _need_selection():
+		return
+	_remember()
+	for i in picked:
+		if look_clip.gtex != "":
+			objects[i]["gtex"] = look_clip.gtex
+			objects[i].erase("texture")
+			objects[i].erase("retex")
+		if look_clip.flat:
+			objects[i]["flat"] = true
+		if look_clip.color != "":
+			objects[i]["color"] = look_clip.color
+		else:
+			objects[i].erase("color")
+	_refresh_looks()
+	_say("Вид вставлен: %d" % picked.size())
+
+
+func _toggle_flat_all() -> void:
+	flat_all = not flat_all
+	_set_config("flat_all", flat_all)
+	_rebuild(true)
+	_say("Ровные цвета на всей карте: " + ("ВКЛ (без запечённых пятен)" if flat_all else "выкл (как в игре)"))
 
 
 func _flat_colors() -> void:
@@ -3575,59 +3782,20 @@ func _build_road_ui(layer: CanvasLayer) -> void:
 	add_child(road_preview)
 
 
-## Берёт у выбранного куска дороги ширину, текстуру и масштаб рисунка.
+## Берёт у выбранного куска дороги размеры и направление. Саму модель (с разметкой) потом тянем по кривой.
 func _road_style(index: int, flip: bool) -> Dictionary:
 	var node: Node3D = nodes[index]
-	var found: Array = []
-	var best_size := -1
+	var has_mesh := false
 	for mi in _meshes_of(node):
-		for s in mi.mesh.get_surface_count():
-			var m: Material = mi.mesh.surface_get_material(s)
-			if m == null or m.resource_name == "":
-				continue
-			var size: int = mi.mesh.surface_get_array_len(s)
-			if size > best_size:
-				best_size = size
-				found = [mi, s, m]
-	if found.is_empty():
-		return {}
-	var mi: MeshInstance3D = found[0]
-	var arrays: Array = mi.mesh.surface_get_arrays(found[1])
-	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
-	if verts.size() < 3 or uvs.size() != verts.size():
+		if not mi.has_meta("placeholder"):
+			has_mesh = true
+	if not has_mesh:
 		return {}
 	var box := _bounds(node)
+	if box.size.x < 0.5 and box.size.z < 0.5:
+		return {}
 	var axis := 0 if box.size.x >= box.size.z else 2
 	var cross := 2 - axis
-	var mean_pos := Vector2.ZERO
-	var mean_uv := Vector2.ZERO
-	for i in verts.size():
-		mean_pos += Vector2(verts[i][axis], verts[i][cross])
-		mean_uv += uvs[i]
-	mean_pos /= verts.size()
-	mean_uv /= verts.size()
-	var var_a := 0.0
-	var var_c := 0.0
-	var cov := [[0.0, 0.0], [0.0, 0.0]]  # [uv компонента][0 вдоль, 1 поперёк]
-	for i in verts.size():
-		var d := Vector2(verts[i][axis], verts[i][cross]) - mean_pos
-		var e := uvs[i] - mean_uv
-		var_a += d.x * d.x
-		var_c += d.y * d.y
-		cov[0][0] += e.x * d.x
-		cov[0][1] += e.x * d.y
-		cov[1][0] += e.y * d.x
-		cov[1][1] += e.y * d.y
-	if var_a < 0.0001 or var_c < 0.0001:
-		return {}
-	var slope_a := [cov[0][0] / var_a, cov[1][0] / var_a]
-	var slope_c := [cov[0][1] / var_c, cov[1][1] / var_c]
-	# Вдоль дороги рисунок меняется сильнее всего у той координаты текстуры, что идёт по длине.
-	var comp_along := 0 if absf(slope_a[0]) >= absf(slope_a[1]) else 1
-	var comp_across := 1 - comp_along
-	var s_along: float = slope_a[comp_along]
-	var s_across: float = slope_c[comp_across]
 	var scale_f := node.global_transform.basis.x.length()
 	var dir_sign := -1.0 if flip else 1.0
 	var axis_vec := Vector3.ZERO
@@ -3644,31 +3812,19 @@ func _road_style(index: int, flip: bool) -> Dictionary:
 	mid[axis] = box.end[axis] if not flip else box.position[axis]
 	mid.y = box.end.y
 	var end_point: Vector3 = node.global_transform * mid
-	var mean_color := Color.WHITE
-	var colors = arrays[Mesh.ARRAY_COLOR]
-	if colors is PackedColorArray and colors.size() > 0:
-		var sum := Vector3.ZERO
-		for c in colors:
-			sum += Vector3(c.r, c.g, c.b)
-		sum /= colors.size()
-		mean_color = Color(sum.x, sum.y, sum.z)
-	var centre_cross: float = box.get_center()[cross]
-	var u0: float = mean_uv[comp_across] - s_across * (mean_pos.y - centre_cross)
-	var v_end: float = mean_uv[comp_along] + s_along * (mid[axis] - mean_pos.x)
-	var m: Material = found[2]
 	return {
-		"tex": m.resource_name,
-		"code": m.get_meta("code") if m.has_meta("code") else m.resource_name,
-		"alpha": m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED,
-		"col": [mean_color.r, mean_color.g, mean_color.b],
-		"w": (box.size[cross] if cross >= 0 else 1.0) * scale_f,
-		"sf": s_along * dir_sign / scale_f,
-		"sw": s_across * across_sign / scale_f,
-		"u0": u0,
-		"v0": v_end,
-		"comp_a": comp_along,
+		"w": box.size[cross] * scale_f,
+		"axis": axis,
+		"flip": flip,
+		"a0": box.position[axis],
+		"a1": box.end[axis],
+		"cc": box.get_center()[cross],
+		"yref": box.end.y,
+		"sc": scale_f,
+		"as": across_sign,
 		"pts": [[end_point.x, end_point.y, end_point.z]],
 		"t0": [forward.x, 0.0, forward.z],
+		"tpl": "",
 	}
 
 
@@ -3680,6 +3836,9 @@ func _road_begin() -> void:
 	road_src = selected
 	road_flip = false
 	if o.has("road"):
+		if not o.road.has("tpl") or o.road.tpl == "":
+			_say("Эта дорога построена старым способом. Продолжите от куска дороги из игры.")
+			return
 		road = o.road.duplicate(true)
 	else:
 		if o.model < 0:
@@ -3687,7 +3846,7 @@ func _road_begin() -> void:
 			return
 		road = _road_style(selected, false)
 		if road.is_empty():
-			_say("У объекта нет текстуры из игры: дорогу построить не от чего")
+			_say("У объекта нет модели: дорогу построить не от чего")
 			return
 	road_mode = true
 	road_bar.visible = true
@@ -3795,56 +3954,109 @@ func _road_preview() -> void:
 	im.surface_end()
 
 
-func _road_material(r: Dictionary) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.cull_mode = BaseMaterial3D.CULL_DISABLED
-	m.vertex_color_use_as_albedo = true
-	m.vertex_color_is_srgb = true
-	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
-	m.resource_name = r.tex
-	var found: Array = assets.find_by_code(r.get("code", r.tex))
-	if not found.is_empty():
-		m.albedo_texture = found[0]
-	if r.alpha:
-		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-	return m
+## Части модели дороги: [{arrays, mat, xf}]. Корень считается неподвижным.
+static func _template_collect(node: Node, xf: Transform3D, out: Array) -> void:
+	if node is MeshInstance3D and node.mesh and not node.has_meta("placeholder"):
+		var t: Transform3D = xf * node.transform
+		for s in node.mesh.get_surface_count():
+			out.append({"arrays": node.mesh.surface_get_arrays(s), "mat": node.mesh.surface_get_material(s), "xf": t})
+	var next: Transform3D = xf * node.transform if node is Node3D else xf
+	for c in node.get_children():
+		_template_collect(c, next, out)
 
 
-func _road_mesh(r: Dictionary, samples: Array, centre: Vector3) -> ArrayMesh:
-	var verts := PackedVector3Array()
-	var uvs := PackedVector2Array()
-	var colors := PackedColorArray()
-	var normals := PackedVector3Array()
-	var indices := PackedInt32Array()
-	var half: float = r.w * 0.5
-	var color := Color(r.col[0], r.col[1], r.col[2])
-	var along: float = 0.0
+## Режет треугольники так, чтобы ни одно ребро не было длиннее max_edge: иначе поворот получится ломаным.
+static func _split_surface(part: Dictionary, max_edge: float) -> Array:
+	var arrays: Array = part.arrays
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var uvs = arrays[Mesh.ARRAY_TEX_UV]
+	var cols = arrays[Mesh.ARRAY_COLOR]
+	var idx = arrays[Mesh.ARRAY_INDEX]
+	var has_uv: bool = uvs is PackedVector2Array and uvs.size() == verts.size()
+	var has_col: bool = cols is PackedColorArray and cols.size() == verts.size()
+	var indexed: bool = idx is PackedInt32Array and idx.size() > 0
+	var count: int = idx.size() if indexed else verts.size()
+	var xf: Transform3D = part.xf
+	var out: Array = []
+	var t := 0
+	while t + 2 < count:
+		var tri: Array = []
+		for k in 3:
+			var vi: int = idx[t + k] if indexed else t + k
+			tri.append([xf * verts[vi], uvs[vi] if has_uv else Vector2.ZERO, cols[vi] if has_col else Color.WHITE])
+		t += 3
+		var stack: Array = [tri]
+		while not stack.is_empty():
+			var cur: Array = stack.pop_back()
+			var longest := 0.0
+			var edge := 0
+			for e in 3:
+				var el: float = cur[e][0].distance_to(cur[(e + 1) % 3][0])
+				if el > longest:
+					longest = el
+					edge = e
+			if longest <= max_edge or out.size() > 60000:
+				out.append(cur)
+				continue
+			var a: Array = cur[edge]
+			var b: Array = cur[(edge + 1) % 3]
+			var o: Array = cur[(edge + 2) % 3]
+			var m := [a[0].lerp(b[0], 0.5), a[1].lerp(b[1], 0.5), a[2].lerp(b[2], 0.5)]
+			stack.append([a, m, o])
+			stack.append([m, b, o])
+	return out
+
+
+static func _road_at(samples: Array, cum: PackedFloat64Array, d: float) -> Array:
+	var k := clampi(cum.bsearch(d), 1, samples.size() - 1)
+	var span: float = cum[k] - cum[k - 1]
+	var f := 0.0 if span < 0.000001 else clampf((d - cum[k - 1]) / span, 0.0, 1.0)
+	var p: Vector3 = samples[k - 1][0].lerp(samples[k][0], f)
+	var t: Vector3 = samples[k - 1][1].lerp(samples[k][1], f)
+	if t.length() < 0.0001:
+		t = samples[k][1]
+	return [p, t.normalized()]
+
+
+## Настоящая дорога: копии самого куска (с разметкой) друг за другом, каждая изгибается по кривой.
+static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, centre: Vector3) -> ArrayMesh:
+	var cum := PackedFloat64Array()
+	var along := 0.0
 	for k in samples.size():
-		var p: Vector3 = samples[k][0]
 		if k > 0:
-			along += p.distance_to(samples[k - 1][0])
-		var t: Vector3 = samples[k][1]
-		var right := t.cross(Vector3.UP).normalized()
-		var v: float = r.v0 + r.sf * along
-		for side in [-1.0, 1.0]:
-			verts.append(p + right * half * side + Vector3(0, 0.03, 0) - centre)
-			var u: float = r.u0 + r.sw * half * side
-			uvs.append(Vector2(u, v) if r.comp_a == 1 else Vector2(v, u))
-			colors.append(color)
-			normals.append(Vector3.UP)
-		if k > 0:
-			var i := k * 2
-			indices.append_array([i - 2, i - 1, i, i - 1, i + 1, i])
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = verts
-	arrays[Mesh.ARRAY_NORMAL] = normals
-	arrays[Mesh.ARRAY_TEX_UV] = uvs
-	arrays[Mesh.ARRAY_COLOR] = colors
-	arrays[Mesh.ARRAY_INDEX] = indices
+			along += samples[k][0].distance_to(samples[k - 1][0])
+		cum.append(along)
+	var axis := int(r.axis)
+	var cross := 2 - axis
+	var flip: bool = r.flip
+	var sc: float = r.sc
+	var piece: float = (r.a1 - r.a0) * sc
 	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	mesh.surface_set_material(0, _road_material(r))
+	if piece < 0.5 or along < 0.5:
+		return mesh
+	var count := maxi(1, roundi(along / piece))
+	var stretch := along / (count * piece)
+	for part in template:
+		var tris := _split_surface(part, 3.0)
+		if tris.is_empty():
+			continue
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		if part.mat:
+			st.set_material(part.mat)
+		for i in count:
+			for tri in tris:
+				for v in tri:
+					var p: Vector3 = v[0]
+					var s: float = ((r.a1 - p[axis]) if flip else (p[axis] - r.a0)) * sc
+					var at := _road_at(samples, cum, (i * piece + s) * stretch)
+					var right: Vector3 = at[1].cross(Vector3.UP).normalized()
+					var world: Vector3 = at[0] + right * ((p[cross] - r.cc) * sc * r["as"]) + Vector3(0, (p.y - r.yref) * sc + 0.03, 0)
+					st.set_color(v[2])
+					st.set_uv(v[1])
+					st.add_vertex(world - centre)
+		st.generate_normals()
+		st.commit(mesh)
 	return mesh
 
 
@@ -3860,11 +4072,30 @@ func _road_build() -> void:
 		if angle > 0.001 and samples[k][0].distance_to(samples[k - 1][0]) / angle < road.w * 0.5:
 			tight = true
 			break
+	var template: Array = []
+	if road.get("tpl", "") != "" and FileAccess.file_exists(road.tpl):
+		var scene := _load_glb(road.tpl)
+		if scene:
+			_template_collect(scene, Transform3D.IDENTITY, template)
+			scene.free()
+	elif road_src >= 0 and not objects[road_src].has("road"):
+		for c in nodes[road_src].get_children():
+			_template_collect(c, Transform3D.IDENTITY, template)
+		DirAccess.make_dir_recursive_absolute("user://roads")
+		var tpl_path := "user://roads/piece_%d.glb" % Time.get_ticks_msec()
+		_write_glb(_clean_copy(nodes[road_src], Transform3D.IDENTITY), tpl_path)
+		road.tpl = tpl_path
+	if template.is_empty():
+		_say("Не удалось взять модель куска дороги")
+		return
 	var centre := Vector3.ZERO
 	for s in samples:
 		centre += s[0]
 	centre /= samples.size()
-	var mesh := _road_mesh(road, samples, centre)
+	var mesh := _road_mesh_bent(road, samples, template, centre)
+	if mesh.get_surface_count() == 0:
+		_say("Дорога получилась пустой: поставьте точку подальше")
+		return
 	var holder := Node3D.new()
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
