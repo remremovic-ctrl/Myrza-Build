@@ -329,6 +329,7 @@ func _build_ui() -> void:
 		["Сохранить сцену...", func(): _ask_file(true, ["*.json"], _save_scene)],
 		["Восстановить автосохранение", func(): _unless_dirty("Заменить сцену автосохранением?", _restore)],
 		[],
+		["Для Годота: папка с моделями и сценой...", func(): _show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], _export_godot)],
 		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
 		["Экспорт выделенного в GLB...", func(): _ask_file(true, ["*.glb"], _export_picked)],
 		["Коллизия в GLB: переключить", _cycle_collision],
@@ -2424,7 +2425,7 @@ func _cycle_collision() -> void:
 
 
 ## Узел с суффиксом -col Godot при импорте превращает в статичное тело с коллизией.
-func _collision_node(index: int, label: String) -> MeshInstance3D:
+func _collision_node(index: int, label: String, local := false) -> MeshInstance3D:
 	if collision_mode == 0:
 		return null
 	var triangles := PackedVector3Array()
@@ -2448,7 +2449,7 @@ func _collision_node(index: int, label: String) -> MeshInstance3D:
 	var node := MeshInstance3D.new()
 	node.mesh = mesh
 	node.name = "%s_%d-col" % [label, index]
-	node.transform = nodes[index].global_transform
+	node.transform = Transform3D.IDENTITY if local else nodes[index].global_transform
 	return node
 
 
@@ -2536,6 +2537,119 @@ func _export_model(path: String) -> void:
 		return
 	var size: float = objects[selected].get("scale", 1.0)
 	_write_glb(_clean_copy(nodes[selected], Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO)), path)
+
+
+# ---------- экспорт для Годота ----------
+
+const CHUNK := 500.0
+var exporting := false
+
+
+static func _safe_name(text: String) -> String:
+	var out := ""
+	for c in text:
+		out += c if (c.unicode_at(0) < 128 and (c == "_" or c == "-" or (c >= "0" and c <= "9") or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z"))) else "_"
+	return out if out != "" else "obj"
+
+
+## Папка для проекта Годота: models/*.glb (каждая модель один раз), chunks/*.tscn, map.tscn, objects.json.
+func _export_godot(folder: String) -> void:
+	if exporting or objects.is_empty():
+		return
+	exporting = true
+	_finish_loading()
+	var project := folder.get_file()
+	DirAccess.make_dir_recursive_absolute(folder + "/models")
+	DirAccess.make_dir_recursive_absolute(folder + "/chunks")
+	var files := {}        # ключ вида -> имя файла
+	var used_names := {}
+	var made := 0
+	var no_mesh := 0
+	var order: Array = []
+	for i in objects.size():
+		var o: Dictionary = objects[i]
+		var key := _node_key(o)
+		if files.has(key):
+			continue
+		var label := _safe_name(assets.defs[o.model][0] if (o.model >= 0 and assets.defs.has(o.model)) else (o.glb.get_file().get_basename() if o.model < 0 else "model_%d" % o.model))
+		if used_names.has(label):
+			used_names[label] += 1
+			label += "_v%d" % used_names[label]
+		else:
+			used_names[label] = 1
+		files[key] = label
+		order.append(i)
+	for n in order.size():
+		var i: int = order[n]
+		var part := _clean_copy(nodes[i], Transform3D.IDENTITY)
+		if part.get_child_count() == 0:
+			files[_node_key(objects[i])] = ""
+			no_mesh += 1
+			part.free()
+			continue
+		part.name = files[_node_key(objects[i])]
+		var solid := _collision_node(i, "model", true)
+		if solid:
+			part.add_child(solid)
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		add_child(part)
+		var error := doc.append_from_scene(part, state)
+		if error == OK:
+			error = doc.write_to_filesystem(state, "%s/models/%s.glb" % [folder, files[_node_key(objects[i])]])
+		part.queue_free()
+		if error == OK:
+			made += 1
+		_say("Для Годота: модели %d из %d" % [n + 1, order.size()])
+		await get_tree().process_frame
+	# Куски карты и список объектов.
+	var chunks := {}
+	var list: Array = []
+	for i in objects.size():
+		var o: Dictionary = objects[i]
+		var label: String = files[_node_key(o)]
+		var cx := int(floor(o.pos.x / CHUNK))
+		var cy := int(floor(o.pos.y / CHUNK))
+		var chunk := "chunk_%d_%d" % [cx, cy]
+		var name := "%s_%d" % [label if label != "" else "empty", i]
+		list.append({"index": i, "model": o.model, "name": name, "file": "models/%s.glb" % label if label != "" else "",
+			"pos": [o.pos.x, o.pos.y, o.pos.z], "rot": [o.rot.x, o.rot.y, o.rot.z], "scale": o.get("scale", 1.0), "chunk": chunk})
+		if label == "":
+			continue
+		if not chunks.has(chunk):
+			chunks[chunk] = []
+		chunks[chunk].append([name, label, var_to_str(nodes[i].global_transform)])
+	for chunk in chunks:
+		var labels: Array = []
+		for row in chunks[chunk]:
+			if not labels.has(row[1]):
+				labels.append(row[1])
+		var text := "[gd_scene load_steps=%d format=3]\n\n" % (labels.size() + 1)
+		for k in labels.size():
+			text += '[ext_resource type="PackedScene" path="res://%s/models/%s.glb" id="%d"]\n' % [project, labels[k], k + 1]
+		text += '\n[node name="%s" type="Node3D"]\n' % chunk
+		for row in chunks[chunk]:
+			text += '\n[node name="%s" parent="." instance=ExtResource("%d")]\ntransform = %s\n' % [row[0], labels.find(row[1]) + 1, row[2]]
+		_write_text("%s/chunks/%s.tscn" % [folder, chunk], text)
+	var names: Array = chunks.keys()
+	names.sort()
+	var map_text := "[gd_scene load_steps=%d format=3]\n\n" % (names.size() + 1)
+	for k in names.size():
+		map_text += '[ext_resource type="PackedScene" path="res://%s/chunks/%s.tscn" id="%d"]\n' % [project, names[k], k + 1]
+	map_text += '\n[node name="Map" type="Node3D"]\n'
+	for k in names.size():
+		map_text += '\n[node name="%s" parent="." instance=ExtResource("%d")]\n' % [names[k], k + 1]
+	_write_text(folder + "/map.tscn", map_text)
+	_write_text(folder + "/objects.json", JSON.stringify({"coordinates": "GTA: x, y, z (z вверх), углы в градусах",
+		"chunk_size": CHUNK, "objects": list}, "\t"))
+	exporting = false
+	_say("Готово. Моделей: %d, кусков карты: %d, объектов: %d.\nПапку %s положите в корень проекта Годота и откройте %s/map.tscn" % [made, names.size(), objects.size(), project, project])
+
+
+func _write_text(path: String, text: String) -> void:
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f:
+		f.store_string(text)
 
 
 # ---------- камера ----------

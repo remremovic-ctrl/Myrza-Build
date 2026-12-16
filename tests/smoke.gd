@@ -312,6 +312,13 @@ func _run() -> void:
 		_fail("map check")
 		return
 	main.check_dialog.hide()
+	var export_dir := "user://godot_export_test"
+	main._export_godot(export_dir)
+	while main.exporting:
+		await process_frame
+	if not FileAccess.file_exists(export_dir + "/map.tscn") or not FileAccess.file_exists(export_dir + "/objects.json"):
+		_fail("godot export")
+		return
 	print("SMOKE OK")
 	quit(0)
 
