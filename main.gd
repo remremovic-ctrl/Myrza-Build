@@ -1864,6 +1864,17 @@ func _dominant_texture(index: int) -> String:
 
 # ---------- скачать объект и заменить обновлённым ----------
 
+## Если имя не введено (получается скрытый файл ".zip"), подставляем своё.
+func _zip_name(path: String, base: String) -> String:
+	var name := path.get_file()
+	if name.to_lower() == ".zip" or name == "":
+		var t := Time.get_datetime_dict_from_system()
+		return path.get_base_dir().path_join("myrza_%s_%02d%02d_%02d%02d%02d.zip" % [base, t.month, t.day, t.hour, t.minute, t.second])
+	if not path.to_lower().ends_with(".zip"):
+		path += ".zip"
+	return path
+
+
 func _picked_center() -> Vector3:
 	var box := AABB(nodes[picked[0]].global_position, Vector3.ZERO)
 	for i in picked:
@@ -1888,8 +1899,7 @@ func _download_picked(path: String) -> void:
 
 func _download_now(path: String) -> void:
 	_load_picked_models()
-	if not path.to_lower().ends_with(".zip"):
-		path += ".zip"
+	path = _zip_name(path, "object")
 	var single := picked.size() == 1
 	var root := Node3D.new()
 	var meta := {"myrza_object": 1, "single": single, "count": picked.size()}
@@ -2537,8 +2547,7 @@ func _save_project_zip(path: String, with_game := true) -> void:
 	if project_busy:
 		return
 	project_busy = true
-	if not path.to_lower().ends_with(".zip"):
-		path += ".zip"
+	path = _zip_name(path, "project")
 	var data: Dictionary = JSON.parse_string(_scene_json())
 	var stored := {}   # исходный путь -> имя в архиве
 	var packer := ZIPPacker.new()
