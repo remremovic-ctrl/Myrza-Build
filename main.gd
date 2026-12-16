@@ -1946,7 +1946,8 @@ func _download_now(path: String) -> void:
 	if not FileAccess.file_exists(path):
 		_say("ZIP не записался: нет доступа к папке или нет места. Выберите другую папку.")
 		return
-	_say("Объект скачан: %s. Измените model.glb и верните через «Заменить выбранное обновлённым»." % path)
+	var kb := int(FileAccess.get_file_as_bytes(path).size() / 1024)
+	_say("Объект скачан: %s (%d КБ). Измените model.glb и верните через «Заменить выбранное обновлённым»." % [path, kb])
 
 
 func _replace_from_file(path: String) -> void:
