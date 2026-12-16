@@ -632,12 +632,19 @@ func _read_materials(b: PackedByteArray, ml: Array, txd: String) -> Array:
 				if not strings.is_empty():
 					var tex_name := _cstr(b, strings[0][1], strings[0][2] - strings[0][1]).to_lower()
 					var found: Array = _find_texture(txd, tex_name)
-					if not found.is_empty():
+					if found.is_empty():
+						# Текстуры нет в файлах (или формат не читается): имя всё равно запоминаем, чтобы её можно было заменить.
+						material.resource_name = tex_name
+						material.set_meta("code", tex_name + "|?")
+					else:
 						material.resource_name = tex_name
 						material.set_meta("code", "%s|%s" % [tex_name, found[2] if found.size() > 2 else txd])
 						material.albedo_texture = found[0]
 						if found[1]:
 							material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+		if material.resource_name == "":
+			material.resource_name = "(без текстуры)"
+			material.set_meta("code", "(без текстуры)|?")
 		out.append(material)
 	return out
 

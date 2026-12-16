@@ -2083,7 +2083,8 @@ func _open_surfaces() -> void:
 	surf_list.clear()
 	for key in keys:
 		var found: Array = assets.find_by_code(key)
-		surf_list.add_item("%s   (%d)" % [str(key).replace("|", " · "), count[key]], found[0] if not found.is_empty() else null)
+		var label := str(key).replace("|?", " · ТЕКСТУРЫ НЕТ В ФАЙЛАХ (серый цвет)").replace("|", " · ")
+		surf_list.add_item("%s   (%d)" % [label, count[key]], found[0] if not found.is_empty() else null)
 	touches.clear()
 	surf_dialog.popup_centered(Vector2i(660, 600))
 
@@ -2103,10 +2104,18 @@ func _surf_merge(everywhere: bool) -> void:
 	var names: Array = []
 	for code in chosen:
 		names.append(str(code).split("|")[0])
+	var target := ""
+	for code in chosen:
+		if not str(code).ends_with("|?"):
+			target = code
+			break
+	if target == "":
+		_say("Все отмеченные без картинки: выберите «Заменить на текстуру из игры...»")
+		return
 	if everywhere:
-		_unify_everywhere(names, chosen[0])
+		_unify_everywhere(names, target)
 	else:
-		_surf_apply(names, chosen[0])
+		_surf_apply(names, target)
 
 
 func _surf_game() -> void:
@@ -2146,8 +2155,8 @@ func _unify_everywhere(names: Array = [], target := "") -> void:
 		return
 	if target == "":
 		target = _dominant_texture(selected)
-	if target == "":
-		_say("У выбранного нет текстуры из игры")
+	if target == "" or target.ends_with("|?"):
+		_say("У выбранного нет читаемой текстуры из игры. Откройте «Текстуры объекта» и выберите вручную")
 		return
 	if names.is_empty():
 		names = [target.split("|")[0]]
@@ -2222,7 +2231,7 @@ func _unify_look() -> void:
 	var votes := {}
 	for i in picked:
 		var code := _dominant_texture(i)
-		if code != "":
+		if code != "" and not code.ends_with("|?"):
 			votes[code] = votes.get(code, 0) + 1
 	if votes.is_empty():
 		_say("У выделенного нет текстур из игры")
@@ -3955,6 +3964,9 @@ func _tap(screen: Vector2) -> void:
 			found = _dominant_texture(index)
 		if found == "":
 			_say("У этого объекта нет текстуры из игры")
+			return
+		if found.ends_with("|?"):
+			_say("Эта текстура не читается из файлов игры (серый цвет). Возьмите другую или выберите из списка.")
 			return
 		if eyedrop_part:
 			eyedrop_part = false
