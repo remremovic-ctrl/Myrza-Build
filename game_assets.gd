@@ -11,7 +11,8 @@ var col_index := {}      # имя модели -> [файл .col, смещени
 var _col_cache := {}
 var _col_file := ""
 var _col_data := PackedByteArray()
-var _tex_index = null      # имя текстуры -> txd
+var _tex_index = null
+var _tex_all: Array = []      # имя текстуры -> txd
 const NAMES := "user://names.json"
 const DAYLIGHT := 90
 const DAY_MIN := 150
@@ -633,6 +634,7 @@ func _read_materials(b: PackedByteArray, ml: Array, txd: String) -> Array:
 					var found: Array = _find_texture(txd, tex_name)
 					if not found.is_empty():
 						material.resource_name = tex_name
+						material.set_meta("code", "%s|%s" % [tex_name, found[2] if found.size() > 2 else txd])
 						material.albedo_texture = found[0]
 						if found[1]:
 							material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
@@ -649,7 +651,7 @@ func _find_texture(txd: String, tex_name: String) -> Array:
 		if dict.at.has(tex_name):
 			if not dict.ready.has(tex_name):
 				_read_texture(_txd_bytes(current), dict.at[tex_name], dict.ready)
-			return dict.ready.get(tex_name, [])
+			return _with_txd(dict.ready.get(tex_name, []), current)
 		if not txd_parent.has(current):
 			break
 		current = txd_parent[current]
@@ -662,8 +664,29 @@ func _find_texture(txd: String, tex_name: String) -> Array:
 		if found.at.has(tex_name):
 			if not found.ready.has(tex_name):
 				_read_texture(_txd_bytes(other), found.at[tex_name], found.ready)
-			return found.ready.get(tex_name, [])
+			return _with_txd(found.ready.get(tex_name, []), other)
 	return []
+
+
+static func _with_txd(entry: Array, txd: String) -> Array:
+	return [] if entry.is_empty() else [entry[0], entry[1], txd]
+
+
+## Текстура по коду «имя|txd» (так различаются одноимённые текстуры из разных txd) или просто по имени.
+func find_by_code(code: String) -> Array:
+	var parts := code.split("|")
+	if parts.size() == 2:
+		return _find_texture(parts[1], parts[0])
+	return _find_texture("", code)
+
+
+## Все текстуры как коды «имя|txd», отсортированы по имени.
+func texture_codes() -> Array:
+	if _tex_index == null:
+		_build_texture_index()
+	var out := _tex_all.duplicate()
+	out.sort()
+	return out
 
 
 ## Названия всех текстур из подключённых txd.
@@ -678,6 +701,7 @@ func texture_names() -> Array:
 ## Читает из каждого txd только названия, не загружая картинки.
 func _build_texture_index() -> void:
 	_tex_index = {}
+	_tex_all = []
 	for file_name in files:
 		if not file_name.ends_with(".txd"):
 			continue
@@ -703,6 +727,7 @@ func _build_texture_index() -> void:
 				var tex_name := _cstr(f.get_buffer(32), 0, 32).to_lower()
 				if not _tex_index.has(tex_name):
 					_tex_index[tex_name] = file_name.get_basename()
+				_tex_all.append("%s|%s" % [tex_name, file_name.get_basename()])
 			p += 12 + size
 
 

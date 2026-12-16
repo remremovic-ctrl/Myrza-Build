@@ -595,13 +595,13 @@ func _build_dialogs() -> void:
 	tex_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tex_list.custom_minimum_size = Vector2(0, 380)
 	tex_list.item_activated.connect(func(i):
-		_texture_chosen(tex_list.get_item_text(i))
+		_texture_chosen(tex_list.get_item_metadata(i))
 		tex_dialog.hide())
 	tex_column.add_child(tex_list)
 	tex_dialog.confirmed.connect(func():
 		var rows := tex_list.get_selected_items()
 		if not rows.is_empty():
-			_texture_chosen(tex_list.get_item_text(rows[0])))
+			_texture_chosen(tex_list.get_item_metadata(rows[0])))
 	ui.add_child(tex_dialog)
 
 	array_dialog.title = "Копировать рядом"
@@ -1612,7 +1612,7 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 			img.generate_mipmaps()
 			texture = ImageTexture.create_from_image(img)
 	elif o.has("gtex"):
-		var found: Array = assets._find_texture("", o.gtex)
+		var found: Array = assets.find_by_code(o.gtex)
 		if not found.is_empty():
 			texture = found[0]
 	for mi in _meshes_of(holder):
@@ -1637,7 +1637,7 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 ## Текстура по описанию: {"g": имя из игры} или {"f": путь к картинке}.
 func _texture_from_spec(spec: Dictionary) -> Texture2D:
 	if spec.has("g"):
-		var found: Array = assets._find_texture("", spec.g)
+		var found: Array = assets.find_by_code(spec.g)
 		return found[0] if not found.is_empty() else null
 	if spec.has("f"):
 		if file_textures.has(spec.f):
@@ -1711,15 +1711,16 @@ func _set_game_texture(tex_name: String) -> void:
 		objects[i]["gtex"] = tex_name
 		objects[i].erase("texture")
 	_refresh_looks()
-	_say("Текстура %s залита на выбранное: %d" % [tex_name, picked.size()])
+	_say("Текстура %s залита на выбранное: %d" % [tex_name.split("|")[0], picked.size()])
 
 
 ## Какая поверхность модели под пальцем: возвращает её исходное название текстуры.
-func _surface_pick(index: int, screen: Vector2) -> String:
+func _surface_pick(index: int, screen: Vector2) -> Array:
 	var origin := camera.project_ray_origin(screen)
 	var direction := camera.project_ray_normal(screen)
 	var best := INF
 	var name := ""
+	var code := ""
 	for mi in _meshes_of(nodes[index]):
 		if mi.has_meta("placeholder"):
 			continue
@@ -1743,8 +1744,9 @@ func _surface_pick(index: int, screen: Vector2) -> String:
 			if d < best:
 				best = d
 				name = material.resource_name
+				code = material.get_meta("code") if material.has_meta("code") else name
 		mi.mesh.set_meta("stris", cache)
-	return name
+	return [name, code]
 
 
 func _start_paint(spec: Dictionary) -> void:
@@ -1752,7 +1754,7 @@ func _start_paint(spec: Dictionary) -> void:
 	paint_mode = true
 	paint_bar.visible = true
 	paint_swatch.texture = _texture_from_spec(spec)
-	paint_label.text = " Текстура: %s. Нажимайте на поверхности " % str(spec.get("g", str(spec.get("f", "")).get_file()))
+	paint_label.text = " Текстура: %s. Нажимайте на поверхности " % str(spec.get("g", str(spec.get("f", "")).get_file())).split("|")[0]
 	_say("Заливка части: нажимайте на ту поверхность, которую нужно перекрасить. Остальное не изменится.")
 
 
@@ -1766,7 +1768,7 @@ func _paint_at(index: int, screen: Vector2) -> void:
 	if index < 0:
 		_say("Мимо объекта")
 		return
-	var hit := _surface_pick(index, screen)
+	var hit: String = _surface_pick(index, screen)[0]
 	if hit == "":
 		_say("Тут нет текстуры из игры, которую можно заменить")
 		return
@@ -1821,7 +1823,7 @@ func _dominant_texture(index: int) -> String:
 				size = mi.mesh.surface_get_array_len(i)
 			if size > best_size:
 				best_size = size
-				best = m.resource_name
+				best = m.get_meta("code") if m.has_meta("code") else m.resource_name
 	return best
 
 
@@ -1909,12 +1911,13 @@ func _fill_textures() -> void:
 	tex_list.clear()
 	var query := tex_search.text.strip_edges().to_lower()
 	var total := 0
-	for tex_name in assets.texture_names():
-		if query == "" or tex_name.contains(query):
+	for code in assets.texture_codes():
+		if query == "" or code.contains(query):
 			total += 1
 			if tex_list.item_count < 40:
-				var found: Array = assets._find_texture("", tex_name)
-				tex_list.add_item(tex_name, found[0] if not found.is_empty() else null)
+				var found: Array = assets.find_by_code(code)
+				var row := tex_list.add_item(code.replace("|", "   ·   "), found[0] if not found.is_empty() else null)
+				tex_list.set_item_metadata(row, code)
 	tex_hint.text = "Показано %d из %d. Чтобы найти нужную, впишите часть названия." % [tex_list.item_count, total]
 
 
@@ -3494,7 +3497,7 @@ func _tap(screen: Vector2) -> void:
 		if index < 0:
 			_say("Пипетка: мимо объекта, отменено")
 			return
-		var found := _surface_pick(index, screen)
+		var found: String = _surface_pick(index, screen)[1]
 		if found == "":
 			found = _dominant_texture(index)
 		if found == "":
@@ -3655,6 +3658,7 @@ func _road_style(index: int, flip: bool) -> Dictionary:
 	var m: Material = found[2]
 	return {
 		"tex": m.resource_name,
+		"code": m.get_meta("code") if m.has_meta("code") else m.resource_name,
 		"alpha": m.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED,
 		"col": [mean_color.r, mean_color.g, mean_color.b],
 		"w": (box.size[cross] if cross >= 0 else 1.0) * scale_f,
@@ -3798,7 +3802,7 @@ func _road_material(r: Dictionary) -> StandardMaterial3D:
 	m.vertex_color_is_srgb = true
 	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 	m.resource_name = r.tex
-	var found: Array = assets._find_texture("", r.tex)
+	var found: Array = assets.find_by_code(r.get("code", r.tex))
 	if not found.is_empty():
 		m.albedo_texture = found[0]
 	if r.alpha:
