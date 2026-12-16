@@ -103,6 +103,12 @@ var name_label := Label.new()
 var color_button := ColorPickerButton.new()
 var collision_mode := 1
 var eyedrop := false
+var eyedrop_part := false
+var paint_mode := false
+var paint_spec := {}
+var paint_bar := PanelContainer.new()
+var tex_part := false
+var file_textures := {}
 var last_input := 0
 var tex_dialog := AcceptDialog.new()
 var tex_search := LineEdit.new()
@@ -309,6 +315,13 @@ func _build_ui() -> void:
 	layer.add_child(ui)
 	_build_fly_ui(layer)
 	_build_road_ui(layer)
+	paint_bar.visible = false
+	paint_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	paint_bar.position.y = 56
+	var paint_row := HBoxContainer.new()
+	paint_bar.add_child(paint_row)
+	_button(paint_row, "Заливка: готово", _stop_paint)
+	layer.add_child(paint_bar)
 
 	var root := _box(ui, VBoxContainer.new())
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -380,9 +393,12 @@ func _build_ui() -> void:
 		["Выровнять по сетке", _align],
 		["Посадить на землю", _to_ground],
 		[],
-		["Текстура из файла (на выбранное)...", _ask_texture],
-		["Текстура из игры (на выбранное)...", _show_texture_list],
-		["Пипетка: взять текстуру с другого объекта", _start_eyedrop],
+		["Залить ЧАСТЬ: текстура из игры...", _paint_from_game],
+		["Залить ЧАСТЬ: текстура из файла...", _paint_from_file],
+		["Залить ЧАСТЬ: пипеткой с другой поверхности", _paint_eyedrop],
+		["Текстура на весь объект: из файла...", _ask_texture],
+		["Текстура на весь объект: из игры...", _show_texture_list],
+		["Пипетка на весь объект", _start_eyedrop],
 		["Убрать запечённый цвет (тёмная земля)", _flat_colors],
 		["Убрать цвет и текстуру", _clear_look],
 	])
@@ -560,13 +576,13 @@ func _build_dialogs() -> void:
 	tex_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tex_list.custom_minimum_size = Vector2(0, 380)
 	tex_list.item_activated.connect(func(i):
-		_set_game_texture(tex_list.get_item_text(i))
+		_texture_chosen(tex_list.get_item_text(i))
 		tex_dialog.hide())
 	tex_column.add_child(tex_list)
 	tex_dialog.confirmed.connect(func():
 		var rows := tex_list.get_selected_items()
 		if not rows.is_empty():
-			_set_game_texture(tex_list.get_item_text(rows[0])))
+			_texture_chosen(tex_list.get_item_text(rows[0])))
 	ui.add_child(tex_dialog)
 
 	array_dialog.title = "Копировать рядом"
@@ -889,7 +905,7 @@ func _load_glb(path: String) -> Node3D:
 
 
 func _node_key(o: Dictionary) -> String:
-	return "%d|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false)]
+	return "%d|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", ""))]
 
 
 func _make_node(o: Dictionary) -> Node3D:
@@ -1567,7 +1583,8 @@ func _is_glb() -> bool:
 
 ## Накладывает цвет и текстуру на копии мешей, чтобы не менять другие объекты.
 func _apply_look(holder: Node3D, o: Dictionary) -> void:
-	if not (o.has("color") or o.has("texture") or o.has("gtex") or o.get("flat", false)):
+	var retex: Dictionary = o.get("retex", {})
+	if not (o.has("color") or o.has("texture") or o.has("gtex") or o.get("flat", false) or not retex.is_empty()):
 		return
 	var texture: ImageTexture = null
 	if o.has("texture"):
@@ -1588,10 +1605,31 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 				m.albedo_color = Color.html(o.color)
 			if texture:
 				m.albedo_texture = texture
+			if retex.has(old.resource_name if old else ""):
+				var part := _texture_from_spec(retex[old.resource_name])
+				if part:
+					m.albedo_texture = part
 			if o.get("flat", false):
 				m.vertex_color_use_as_albedo = false
 			mesh.surface_set_material(i, m)
 		mi.mesh = mesh
+
+
+## Текстура по описанию: {"g": имя из игры} или {"f": путь к картинке}.
+func _texture_from_spec(spec: Dictionary) -> Texture2D:
+	if spec.has("g"):
+		var found: Array = assets._find_texture("", spec.g)
+		return found[0] if not found.is_empty() else null
+	if spec.has("f"):
+		if file_textures.has(spec.f):
+			return file_textures[spec.f]
+		var img := Image.load_from_file(spec.f)
+		if img:
+			img.generate_mipmaps()
+			var tex := ImageTexture.create_from_image(img)
+			file_textures[spec.f] = tex
+			return tex
+	return null
 
 
 func _refresh_selected() -> void:
@@ -1657,6 +1695,87 @@ func _set_game_texture(tex_name: String) -> void:
 	_say("Текстура %s залита на выбранное: %d" % [tex_name, picked.size()])
 
 
+## Какая поверхность модели под пальцем: возвращает её исходное название текстуры.
+func _surface_pick(index: int, screen: Vector2) -> String:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := INF
+	var name := ""
+	for mi in _meshes_of(nodes[index]):
+		if mi.has_meta("placeholder"):
+			continue
+		var cache: Dictionary = mi.mesh.get_meta("stris") if mi.mesh.has_meta("stris") else {}
+		var local: Transform3D = mi.global_transform.affine_inverse()
+		for sidx in mi.mesh.get_surface_count():
+			var material: Material = mi.mesh.surface_get_material(sidx)
+			if material == null or material.resource_name == "":
+				continue
+			if not cache.has(sidx):
+				var part := ArrayMesh.new()
+				part.add_surface_from_arrays(mi.mesh.surface_get_primitive_type(sidx), mi.mesh.surface_get_arrays(sidx))
+				cache[sidx] = part.generate_triangle_mesh()
+			var tri: TriangleMesh = cache[sidx]
+			if tri == null:
+				continue
+			var found: Dictionary = tri.intersect_ray(local * origin, (local.basis * direction).normalized())
+			if found.is_empty():
+				continue
+			var d := origin.distance_to(mi.global_transform * found.position)
+			if d < best:
+				best = d
+				name = material.resource_name
+		mi.mesh.set_meta("stris", cache)
+	return name
+
+
+func _start_paint(spec: Dictionary) -> void:
+	paint_spec = spec
+	paint_mode = true
+	paint_bar.visible = true
+	_say("Заливка части: нажимайте на ту поверхность, которую нужно перекрасить. Остальное не изменится.")
+
+
+func _stop_paint() -> void:
+	paint_mode = false
+	paint_bar.visible = false
+	_say("Заливка закончена")
+
+
+func _paint_at(index: int, screen: Vector2) -> void:
+	if index < 0:
+		_say("Мимо объекта")
+		return
+	var hit := _surface_pick(index, screen)
+	if hit == "":
+		_say("Тут нет текстуры из игры, которую можно заменить")
+		return
+	_remember()
+	var table: Dictionary = objects[index].get("retex", {})
+	table[hit] = paint_spec
+	objects[index]["retex"] = table
+	nodes[index].queue_free()
+	nodes[index] = _make_node(objects[index])
+	_refresh_selection()
+	_say("Заменена только текстура «%s» на этом объекте" % hit)
+
+
+func _paint_from_file() -> void:
+	_ask_file(false, ["*.png,*.jpg,*.jpeg"], func(path): _start_paint({"f": path}))
+
+
+func _paint_from_game() -> void:
+	tex_part = true
+	touches.clear()
+	tex_dialog.popup_centered(Vector2i(640, 560))
+	_fill_textures()
+
+
+func _paint_eyedrop() -> void:
+	eyedrop = true
+	eyedrop_part = true
+	_say("Пипетка: нажмите на поверхность, чью текстуру взять. Потом нажимайте, куда её залить.")
+
+
 func _start_eyedrop() -> void:
 	if not _need_selection():
 		return
@@ -1695,7 +1814,16 @@ func _flat_colors() -> void:
 	_say("Запечённые цвета убраны у выбранного")
 
 
+func _texture_chosen(tex_name: String) -> void:
+	if tex_part:
+		tex_part = false
+		_start_paint({"g": tex_name})
+	else:
+		_set_game_texture(tex_name)
+
+
 func _show_texture_list() -> void:
+	tex_part = false
 	if not _need_selection():
 		return
 	touches.clear()
@@ -1722,6 +1850,7 @@ func _clear_look() -> void:
 		objects[i].erase("texture")
 		objects[i].erase("gtex")
 		objects[i].erase("flat")
+		objects[i].erase("retex")
 	_refresh_looks()
 
 
@@ -1916,12 +2045,23 @@ func _unpack(path: String) -> void:
 			var parser2 := MapIO.new()
 			extra = parser2.load_text(FileAccess.get_file_as_string(best), best.get_extension().to_lower())
 			assets.learn(parser2.names)
+		# Добавленное ставим вокруг метки (или центра экрана), а не в чужих координатах:
+		# так карта остаётся на виду, а новое рядом, и камера никуда не улетает.
+		var mean := Vector3.ZERO
+		for o in extra:
+			mean += o.pos
+		mean /= maxi(extra.size(), 1)
+		var shift := _to_gta(_spawn_point()) - mean
 		for o in extra:
 			o.src = -1
-		_rebuild(true)
+			o.pos += shift
+		_rebuild()
 		_append_many(extra)
-		_focus()
-		_say("Добавлено объектов: %d. Карта осталась." % extra.size())
+		if extra.size() > 20:
+			_select(-1)
+		else:
+			_focus()
+		_say("Добавлено объектов: %d. Карта осталась, новое стоит у метки." % extra.size())
 		return
 	if best != "":
 		_drop_nodes()
@@ -3032,11 +3172,20 @@ func _tap(screen: Vector2) -> void:
 		if index < 0:
 			_say("Пипетка: мимо объекта, отменено")
 			return
-		var found := _dominant_texture(index)
+		var found := _surface_pick(index, screen)
+		if found == "":
+			found = _dominant_texture(index)
 		if found == "":
 			_say("У этого объекта нет текстуры из игры")
 			return
-		_set_game_texture(found)
+		if eyedrop_part:
+			eyedrop_part = false
+			_start_paint({"g": found})
+		else:
+			_set_game_texture(found)
+		return
+	if paint_mode:
+		_paint_at(index, screen)
 		return
 	if multi:
 		_toggle(index)
