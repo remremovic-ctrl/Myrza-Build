@@ -334,6 +334,7 @@ func _build_ui() -> void:
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
 		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
 		["Сохранить", _save],
+		["Сохранить проект в ZIP...", func(): _ask_file(true, ["*.zip"], _save_project_zip)],
 		["Сохранить версию (слот)", _save_version],
 		["Проверка карты...", _check_map],
 		["Последние карты и версии...", _show_slots],
@@ -1918,6 +1919,8 @@ func _add_from_file(path: String) -> void:
 func _open_file(path: String) -> void:
 	var kind := path.get_extension().to_lower()
 	if kind.begins_with("zip"):
+		if _open_project_zip(path):
+			return
 		_import_zip(path)
 		return
 	if kind == "glb" or kind == "dff":
@@ -2200,6 +2203,95 @@ func _apply_loaded(content: String) -> void:
 		distance = view[5]
 		_update_camera()
 	_say("Открыто то, на чём остановились. Объектов: %d" % objects.size())
+
+
+# ---------- проект в ZIP ----------
+
+## Всё своё (сцена, дороги, свои GLB и картинки) в одном ZIP. Модели игры остаются в приложении.
+func _save_project_zip(path: String) -> void:
+	if objects.is_empty():
+		_say("Карта пуста: нечего сохранять")
+		return
+	if not path.to_lower().ends_with(".zip"):
+		path += ".zip"
+	var data: Dictionary = JSON.parse_string(_scene_json())
+	var stored := {}   # исходный путь -> имя в архиве
+	var packer := ZIPPacker.new()
+	if packer.open(path) != OK:
+		_say("Не удалось создать файл: " + path)
+		return
+	var count := 0
+	for c in data.objects:
+		for field in ["glb", "texture"]:
+			if c.has(field):
+				c[field] = _pack_file(packer, stored, c[field])
+		if c.has("retex"):
+			for key in c.retex:
+				if c.retex[key].has("f"):
+					c.retex[key]["f"] = _pack_file(packer, stored, c.retex[key].f)
+	data["myrza_project"] = 1
+	data["path"] = ""
+	packer.start_file("project.json")
+	packer.write_file(JSON.stringify(data).to_utf8_buffer())
+	packer.close_file()
+	packer.close()
+	count = stored.size()
+	dirty = false
+	_say("Проект сохранён: %s\nОбъектов: %d, своих файлов внутри: %d.\nОткройте этот ZIP через «Открыть карту», чтобы продолжить." % [path, objects.size(), count])
+
+
+func _pack_file(packer: ZIPPacker, stored: Dictionary, source: String) -> String:
+	if stored.has(source):
+		return stored[source]
+	if not FileAccess.file_exists(source):
+		return source
+	var inner := "files/%d_%s" % [stored.size(), source.get_file()]
+	packer.start_file(inner)
+	packer.write_file(FileAccess.get_file_as_bytes(source))
+	packer.close_file()
+	stored[source] = inner
+	return inner
+
+
+## Возвращает true, если это проект Myrza Build, и открывает его.
+func _open_project_zip(path: String) -> bool:
+	var entries: Array = GameAssets.zip_entries(path)
+	var head := -1
+	for i in entries.size():
+		if str(entries[i][6]) == "project.json":
+			head = i
+			break
+	if head < 0:
+		return false
+	var text := GameAssets.zip_read(entries[head]).get_string_from_utf8()
+	var data = JSON.parse_string(text)
+	if not (data is Dictionary) or not data.has("myrza_project"):
+		return false
+	var folder := "user://projects/" + path.get_file().get_basename().validate_filename()
+	for e in entries:
+		var inner: String = str(e[6]).replace("\\", "/")
+		if not inner.begins_with("files/") or inner.contains(".."):
+			continue
+		var out := folder.path_join(inner)
+		DirAccess.make_dir_recursive_absolute(out.get_base_dir())
+		_extract(e, out)
+	for c in data.objects:
+		for field in ["glb", "texture"]:
+			if c.has(field) and str(c[field]).begins_with("files/"):
+				c[field] = folder.path_join(c[field])
+		if c.has("retex"):
+			for key in c.retex:
+				if c.retex[key].has("f") and str(c.retex[key].f).begins_with("files/"):
+					c.retex[key]["f"] = folder.path_join(c.retex[key].f)
+	if not _load_scene(JSON.stringify(data)):
+		return false
+	_apply_loaded(JSON.stringify(data))
+	current_path = ""
+	current_slot = ""
+	dirty = false
+	_remember_session()
+	_say("Проект открыт: объектов %d" % objects.size())
+	return true
 
 
 # ---------- проверка карты ----------

@@ -319,6 +319,13 @@ func _run() -> void:
 	if not FileAccess.file_exists(export_dir + "/map.tscn") or not FileAccess.file_exists(export_dir + "/objects.json"):
 		_fail("godot export")
 		return
+	var project_zip := "user://project_test.zip"
+	var count_before: int = main.objects.size()
+	main._save_project_zip(project_zip)
+	main._new_map()
+	if main.objects.size() != 0 or not main._open_project_zip(project_zip) or main.objects.size() != count_before:
+		_fail("project zip %d/%d" % [main.objects.size(), count_before])
+		return
 	print("SMOKE OK")
 	quit(0)
 
