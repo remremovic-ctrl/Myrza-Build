@@ -1071,6 +1071,25 @@ func _finish_loading() -> void:
 	stream_dirty = true
 
 
+## Загружает модели только выбранных объектов (не всей карты).
+func _load_picked_models() -> void:
+	var need := {}
+	for i in picked:
+		var m: int = objects[i].model
+		if m >= 0 and not assets.is_ready(m):
+			need[m] = []
+	if need.is_empty():
+		return
+	for j in mini(objects.size(), nodes.size()):
+		if need.has(objects[j].model):
+			need[objects[j].model].append(nodes[j])
+	waiting = need
+	pending = need.keys()
+	while not pending.is_empty():
+		_load_next_model()
+	stream_dirty = true
+
+
 func _place(node: Node3D, o: Dictionary) -> void:
 	var size: float = o.get("scale", 1.0)
 	node.visible = not o.get("hidden", false)
@@ -1854,10 +1873,21 @@ func _picked_center() -> Vector3:
 
 ## Выбранное -> ZIP с model.glb и meta.json. Один объект выгружается "как есть" (без поворота и масштаба).
 func _download_picked(path: String) -> void:
-	_finish_loading()
 	if picked.is_empty():
 		_say("Сначала выделите объект")
 		return
+	if exporting:
+		return
+	exporting = true
+	_say("Готовлю объект для скачивания...")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_download_now(path)
+	exporting = false
+
+
+func _download_now(path: String) -> void:
+	_load_picked_models()
 	if not path.to_lower().ends_with(".zip"):
 		path += ".zip"
 	var single := picked.size() == 1
@@ -1903,6 +1933,9 @@ func _download_picked(path: String) -> void:
 	packer.close_file()
 	packer.close()
 	DirAccess.remove_absolute(tmp)
+	if not FileAccess.file_exists(path):
+		_say("ZIP не записался: нет доступа к папке или нет места. Выберите другую папку.")
+		return
 	_say("Объект скачан: %s. Измените model.glb и верните через «Заменить выбранное обновлённым»." % path)
 
 
@@ -3125,10 +3158,10 @@ func _export_map(path: String) -> void:
 
 
 func _export_picked(path: String) -> void:
-	_finish_loading()
 	if picked.is_empty():
 		_say("Сначала выделите объекты")
 		return
+	_load_picked_models()
 	var root := Node3D.new()
 	for i in picked:
 		root.add_child(_clean_copy(nodes[i], nodes[i].global_transform))
@@ -3179,10 +3212,10 @@ func _cycle_textures() -> void:
 
 
 func _export_model(path: String) -> void:
-	_finish_loading()
 	if selected < 0:
 		_say("Сначала выберите объект")
 		return
+	_load_picked_models()
 	var size: float = objects[selected].get("scale", 1.0)
 	_write_glb(_clean_copy(nodes[selected], Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO)), path)
 

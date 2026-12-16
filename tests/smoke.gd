@@ -320,7 +320,7 @@ func _run() -> void:
 	main._select(pick_index)
 	var pos_before: Vector3 = main.objects[pick_index].pos
 	var count_obj: int = main.objects.size()
-	main._download_picked("user://dl_test.zip")
+	await main._download_picked("user://dl_test.zip")
 	if not FileAccess.file_exists("user://dl_test.zip"):
 		_fail("download zip")
 		return
