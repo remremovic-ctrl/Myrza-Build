@@ -326,6 +326,11 @@ func _run() -> void:
 	if main.objects.size() != 0 or not main._open_project_zip(project_zip) or main.objects.size() != count_before:
 		_fail("project zip %d/%d" % [main.objects.size(), count_before])
 		return
+	OS.set_environment("MYRZA_BACKUP_TEST", "user://backup_test")
+	main._mirror_backup(true)
+	if not FileAccess.file_exists("user://backup_test/autosave.json") or not DirAccess.dir_exists_absolute("user://backup_test/slots"):
+		_fail("backup mirror")
+		return
 	print("SMOKE OK")
 	quit(0)
 

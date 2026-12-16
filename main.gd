@@ -136,6 +136,7 @@ var booted := false
 
 func _ready() -> void:
 	get_tree().quit_on_go_back = false
+	_restore_backup()
 	assets.load_learned()
 	OS.request_permissions()
 	_build_world()
@@ -2380,6 +2381,60 @@ func _build_check_dialog() -> void:
 	ui.add_child(check_dialog)
 
 
+# ---------- копия вне приложения ----------
+# Данные приложения стираются при удалении. Копия лежит в общей памяти телефона
+# и возвращается при первом запуске после новой установки.
+
+const BACKUP_DIR := "/storage/emulated/0/MyrzaBuild/backup"
+const BACKUP_PARTS := ["slots", "roads", "projects"]
+const BACKUP_FILES := ["autosave.json", "names.json", "settings.cfg"]
+var last_backup := 0
+
+
+func _backup_enabled() -> bool:
+	return OS.get_name() == "Android" or OS.has_environment("MYRZA_BACKUP_TEST")
+
+
+func _backup_root() -> String:
+	return OS.get_environment("MYRZA_BACKUP_TEST") if OS.has_environment("MYRZA_BACKUP_TEST") else BACKUP_DIR
+
+
+static func _copy_tree(from: String, to: String) -> void:
+	DirAccess.make_dir_recursive_absolute(to)
+	for file_name in DirAccess.get_files_at(from):
+		DirAccess.copy_absolute(from.path_join(file_name), to.path_join(file_name))
+	for sub in DirAccess.get_directories_at(from):
+		_copy_tree(from.path_join(sub), to.path_join(sub))
+
+
+func _mirror_backup(force := false) -> void:
+	if not _backup_enabled() or (not force and Time.get_ticks_msec() - last_backup < 30000):
+		return
+	last_backup = Time.get_ticks_msec()
+	var root := _backup_root()
+	DirAccess.make_dir_recursive_absolute(root)
+	for part in BACKUP_PARTS:
+		if DirAccess.dir_exists_absolute("user://" + part):
+			_copy_tree("user://" + part, root.path_join(part))
+	for file_name in BACKUP_FILES:
+		if FileAccess.file_exists("user://" + file_name):
+			DirAccess.copy_absolute("user://" + file_name, root.path_join(file_name))
+
+
+func _restore_backup() -> void:
+	if not _backup_enabled() or FileAccess.file_exists(AUTOSAVE) or DirAccess.dir_exists_absolute(SLOTS):
+		return
+	var root := _backup_root()
+	if not DirAccess.dir_exists_absolute(root):
+		return
+	for part in BACKUP_PARTS:
+		if DirAccess.dir_exists_absolute(root.path_join(part)):
+			_copy_tree(root.path_join(part), "user://" + part)
+	for file_name in BACKUP_FILES:
+		if FileAccess.file_exists(root.path_join(file_name)):
+			DirAccess.copy_absolute(root.path_join(file_name), "user://" + file_name)
+
+
 # ---------- слоты и последние карты ----------
 
 const SLOTS := "user://slots"
@@ -2548,6 +2603,7 @@ func _autosave(force := false) -> void:
 		autosave_needed = false
 		if force:
 			_save_slot(current_slot, json, _slot_title(), true)
+			_mirror_backup()
 
 
 func _load_scene(content: String) -> bool:
