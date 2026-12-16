@@ -71,6 +71,10 @@ var stick_index := -1
 var stick_origin := Vector2.ZERO
 var stick_vec := Vector2.ZERO
 var look_index := -1
+var look_moved := 0.0
+var look_started := 0
+var fly_edit := false
+var fly_edit_button: Button
 var fly_bar := PanelContainer.new()
 var marker := MeshInstance3D.new()
 var marker_set := false
@@ -112,6 +116,11 @@ var file_textures := {}
 var last_input := 0
 var tex_dialog := AcceptDialog.new()
 var tex_search := LineEdit.new()
+var tex_hint := Label.new()
+var fill_dialog := AcceptDialog.new()
+var fill_target := OptionButton.new()
+var paint_swatch := TextureRect.new()
+var paint_label := Label.new()
 var tex_list := ItemList.new()
 var spins: Array[SpinBox] = []   # pos XYZ, rot XYZ, размер
 var tool_buttons: Array[Button] = []
@@ -316,11 +325,18 @@ func _build_ui() -> void:
 	layer.add_child(ui)
 	_build_fly_ui(layer)
 	_build_road_ui(layer)
+	_build_part_ui(layer)
 	paint_bar.visible = false
 	paint_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
 	paint_bar.position.y = 56
 	var paint_row := HBoxContainer.new()
 	paint_bar.add_child(paint_row)
+	paint_swatch.custom_minimum_size = Vector2(48, 48)
+	paint_swatch.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	paint_swatch.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	paint_row.add_child(paint_swatch)
+	paint_label.text = ""
+	paint_row.add_child(paint_label)
 	_button(paint_row, "Заливка: готово", _stop_paint)
 	layer.add_child(paint_bar)
 
@@ -396,12 +412,8 @@ func _build_ui() -> void:
 		["Выровнять по сетке", _align],
 		["Посадить на землю", _to_ground],
 		[],
-		["Залить ЧАСТЬ: текстура из игры...", _paint_from_game],
-		["Залить ЧАСТЬ: текстура из файла...", _paint_from_file],
-		["Залить ЧАСТЬ: пипеткой с другой поверхности", _paint_eyedrop],
-		["Текстура на весь объект: из файла...", _ask_texture],
-		["Текстура на весь объект: из игры...", _show_texture_list],
-		["Пипетка на весь объект", _start_eyedrop],
+		["Заливка текстуры...", _open_fill],
+		["Выбрать часть объекта (отделить кусок)...", _part_begin],
 		["Убрать запечённый цвет (тёмная земля)", _flat_colors],
 		["Убрать цвет и текстуру", _clear_look],
 	])
@@ -506,6 +518,7 @@ func _build_ui() -> void:
 	_build_dialogs()
 	_build_slots_dialog()
 	_build_check_dialog()
+	_build_fill_dialog()
 	_build_popups()
 
 
@@ -576,6 +589,9 @@ func _build_dialogs() -> void:
 	tex_search.placeholder_text = "Название текстуры"
 	tex_search.text_changed.connect(func(_t): _fill_textures())
 	tex_column.add_child(tex_search)
+	tex_column.add_child(tex_hint)
+	tex_list.icon_mode = ItemList.ICON_MODE_LEFT
+	tex_list.fixed_icon_size = Vector2i(72, 72)
 	tex_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tex_list.custom_minimum_size = Vector2(0, 380)
 	tex_list.item_activated.connect(func(i):
@@ -1735,6 +1751,8 @@ func _start_paint(spec: Dictionary) -> void:
 	paint_spec = spec
 	paint_mode = true
 	paint_bar.visible = true
+	paint_swatch.texture = _texture_from_spec(spec)
+	paint_label.text = " Текстура: %s. Нажимайте на поверхности " % str(spec.get("g", str(spec.get("f", "")).get_file()))
 	_say("Заливка части: нажимайте на ту поверхность, которую нужно перекрасить. Остальное не изменится.")
 
 
@@ -1817,6 +1835,59 @@ func _flat_colors() -> void:
 	_say("Запечённые цвета убраны у выбранного")
 
 
+func _open_fill() -> void:
+	touches.clear()
+	fill_dialog.popup_centered(Vector2i(640, 420))
+
+
+func _build_fill_dialog() -> void:
+	fill_dialog.title = "Заливка текстуры"
+	fill_dialog.ok_button_text = "Закрыть"
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", 10)
+	fill_dialog.add_child(column)
+	var intro := Label.new()
+	intro.text = "1. Выберите, что красить.\n2. Выберите, откуда взять текстуру.\n3. Если красите часть, нажимайте на нужную поверхность объекта на экране: поменяется только она, остальное не тронется."
+	intro.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	intro.custom_minimum_size = Vector2(560, 0)
+	column.add_child(intro)
+	fill_target.add_item("Только часть, на которую нажму")
+	fill_target.add_item("Весь выбранный объект")
+	column.add_child(fill_target)
+	for pair in [["Текстура из игры (список с картинками)", _fill_from_game], ["Текстура из файла (PNG, JPG)", _fill_from_file], ["Пипетка: взять текстуру с поверхности на экране", _fill_eyedrop]]:
+		var b := _button(column, pair[0], pair[1])
+		b.custom_minimum_size = Vector2(0, 56)
+	ui.add_child(fill_dialog)
+
+
+func _fill_part() -> bool:
+	return fill_target.selected == 0
+
+
+func _fill_from_game() -> void:
+	fill_dialog.hide()
+	if _fill_part():
+		_paint_from_game()
+	else:
+		_show_texture_list()
+
+
+func _fill_from_file() -> void:
+	fill_dialog.hide()
+	if _fill_part():
+		_paint_from_file()
+	else:
+		_ask_texture()
+
+
+func _fill_eyedrop() -> void:
+	fill_dialog.hide()
+	if _fill_part():
+		_paint_eyedrop()
+	else:
+		_start_eyedrop()
+
+
 func _texture_chosen(tex_name: String) -> void:
 	if tex_part:
 		tex_part = false
@@ -1837,11 +1908,14 @@ func _show_texture_list() -> void:
 func _fill_textures() -> void:
 	tex_list.clear()
 	var query := tex_search.text.strip_edges().to_lower()
+	var total := 0
 	for tex_name in assets.texture_names():
 		if query == "" or tex_name.contains(query):
-			tex_list.add_item(tex_name)
-			if tex_list.item_count >= 300:
-				break
+			total += 1
+			if tex_list.item_count < 40:
+				var found: Array = assets._find_texture("", tex_name)
+				tex_list.add_item(tex_name, found[0] if not found.is_empty() else null)
+	tex_hint.text = "Показано %d из %d. Чтобы найти нужную, впишите часть названия." % [tex_list.item_count, total]
 
 
 func _clear_look() -> void:
@@ -3111,6 +3185,7 @@ func _build_fly_ui(layer: CanvasLayer) -> void:
 	down.button_up.connect(func(): fly_up = 0.0)
 	_button(row, "Медл.", _fly_speed_change.bind(0.5))
 	_button(row, "Быстр.", _fly_speed_change.bind(2.0))
+	fly_edit_button = _button(row, "Правка: выкл", _toggle_fly_edit)
 	_button(row, "Выйти", _toggle_fly)
 	layer.add_child(fly_bar)
 
@@ -3162,7 +3237,8 @@ func _fly_speed_change(factor: float) -> void:
 	_say("Скорость полёта: %d" % int(fly_speed * move_speed))
 
 
-func _fly_input(event: InputEvent) -> void:
+## Возвращает true, если касание ушло на управление полётом (иначе его разберёт обычная правка).
+func _fly_input(event: InputEvent) -> bool:
 	var size := get_viewport().get_visible_rect().size
 	if event is InputEventScreenTouch:
 		if event.pressed:
@@ -3170,30 +3246,52 @@ func _fly_input(event: InputEvent) -> void:
 				stick_index = event.index
 				stick_origin = event.position
 				stick_vec = Vector2.ZERO
-			elif look_index < 0 and event.position.x >= size.x * 0.4:
+				fly_pad.queue_redraw()
+				return true
+			if not fly_edit and look_index < 0 and event.position.x >= size.x * 0.4:
 				look_index = event.index
-		else:
-			if event.index == stick_index:
-				stick_index = -1
-				stick_vec = Vector2.ZERO
-			elif event.index == look_index:
-				look_index = -1
-		fly_pad.queue_redraw()
-	elif event is InputEventScreenDrag:
+				look_moved = 0.0
+				look_started = Time.get_ticks_msec()
+				return true
+			return false
+		if event.index == stick_index:
+			stick_index = -1
+			stick_vec = Vector2.ZERO
+			fly_pad.queue_redraw()
+			return true
+		if event.index == look_index:
+			look_index = -1
+			# Короткое нажатие без сдвига выбирает объект, как в обычном режиме.
+			if look_moved < 20.0 and Time.get_ticks_msec() - look_started < 350:
+				_tap(event.position)
+			return true
+		return false
+	if event is InputEventScreenDrag:
 		if event.index == stick_index:
 			stick_vec = ((event.position - stick_origin) / 90.0).limit_length(1.0)
 			fly_pad.queue_redraw()
-		elif event.index == look_index:
+			return true
+		if event.index == look_index:
+			look_moved += event.relative.length()
 			yaw -= event.relative.x * 0.005
 			pitch = clampf(pitch - event.relative.y * 0.005, -1.55, 1.55)
 			_update_camera()
+			return true
+	return false
+
+
+func _toggle_fly_edit() -> void:
+	fly_edit = not fly_edit
+	fly_edit_button.text = "Правка: ВКЛ" if fly_edit else "Правка: выкл"
+	look_index = -1
+	_say("Правка в полёте включена: нажмите на объект, потом двигайте его пальцем справа. Взгляд — перетаскиванием по пустому месту." if fly_edit else "Правка выключена: правый палец поворачивает взгляд, короткое нажатие выбирает объект")
 
 
 func _unhandled_input(event: InputEvent) -> void:
 	last_input = Time.get_ticks_msec()
 	if flying and (event is InputEventScreenTouch or event is InputEventScreenDrag):
-		_fly_input(event)
-		return
+		if _fly_input(event):
+			return
 	if event is InputEventScreenTouch:
 		if event.pressed:
 			if touches.is_empty():
@@ -3225,7 +3323,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				_update_camera()
 			elif moved >= 24.0:
 				_drag(event.position)
-		elif touches.size() == 2:
+		elif touches.size() == 2 and not flying:
 			var other := Vector2.ZERO
 			for k in touches:
 				if k != event.index:
@@ -3386,6 +3484,9 @@ func _tap(screen: Vector2) -> void:
 	last_tap_pos = screen
 	if road_mode:
 		_road_add(screen)
+		return
+	if part_mode:
+		_part_tap(screen)
 		return
 	var index := _object_at(screen)
 	if eyedrop:
@@ -3783,3 +3884,353 @@ func _road_build() -> void:
 	else:
 		_append(entry)
 	_say("Дорога построена" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else ""))
+
+
+# ---------- выбор части объекта ----------
+
+var part_mode := false
+var part_index := -1
+var part_sel := {}          # "m:s" -> {номер треугольника: true}
+var part_data := {}         # "m:s" -> {mi, m, verts, idx, tri, count}
+var part_islands := {}      # "m:s" -> PackedInt32Array: номер связной части у каждого треугольника
+var part_radius := 0.0      # 0 = связная часть, иначе кисть в метрах
+var part_minus := false
+var part_overlay := Node3D.new()
+var part_bar := PanelContainer.new()
+var part_label := Label.new()
+var part_radius_button: Button
+var part_minus_button: Button
+const PART_RADII := [0.0, 2.0, 5.0, 10.0, 25.0]
+
+
+func _build_part_ui(layer: CanvasLayer) -> void:
+	part_bar.visible = false
+	part_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	part_bar.position.y = 56
+	var column := VBoxContainer.new()
+	part_bar.add_child(column)
+	column.add_child(part_label)
+	var row1 := HBoxContainer.new()
+	column.add_child(row1)
+	part_radius_button = _button(row1, "Захват: связная часть", _part_cycle_radius)
+	part_minus_button = _button(row1, "Режим: добавлять", _part_toggle_minus)
+	_button(row1, "Сбросить", _part_reset)
+	var row2 := HBoxContainer.new()
+	column.add_child(row2)
+	_button(row2, "Оставить только это", _part_commit.bind("keep"))
+	_button(row2, "Убрать это", _part_commit.bind("remove"))
+	_button(row2, "Вынести отдельно", _part_commit.bind("split"))
+	_button(row2, "Готово", _part_end)
+	layer.add_child(part_bar)
+	add_child(part_overlay)
+
+
+func _part_begin() -> void:
+	if selected < 0:
+		_say("Сначала выберите объект, из которого нужна часть")
+		return
+	var node: Node3D = nodes[selected]
+	part_data = {}
+	var m := 0
+	for mi in _meshes_of(node):
+		if mi.has_meta("placeholder"):
+			continue
+		for s in mi.mesh.get_surface_count():
+			if mi.mesh.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
+				continue
+			var arrays: Array = mi.mesh.surface_get_arrays(s)
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			var idx = arrays[Mesh.ARRAY_INDEX]
+			if idx == null or idx.is_empty():
+				idx = PackedInt32Array(range(verts.size()))
+			var probe := ArrayMesh.new()
+			probe.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			part_data["%d:%d" % [m, s]] = {"mi": mi, "m": m, "s": s, "verts": verts, "idx": idx, "tri": probe.generate_triangle_mesh(), "count": idx.size() / 3, "arrays": arrays}
+		m += 1
+	if part_data.is_empty():
+		_say("Модель ещё не загрузилась или у неё нет граней. Подождите и повторите.")
+		return
+	part_index = selected
+	part_sel = {}
+	part_islands = {}
+	part_mode = true
+	part_bar.visible = true
+	_part_refresh()
+	_say("Выбор части: нажимайте на нужный кусок объекта. «Захват» меняет размер: связная часть или кисть в метрах.")
+
+
+func _part_end() -> void:
+	part_mode = false
+	part_bar.visible = false
+	for c in part_overlay.get_children():
+		c.queue_free()
+	part_data = {}
+	part_islands = {}
+	part_sel = {}
+
+
+func _part_cycle_radius() -> void:
+	var at := PART_RADII.find(part_radius)
+	part_radius = PART_RADII[(at + 1) % PART_RADII.size()]
+	part_radius_button.text = "Захват: связная часть" if part_radius <= 0.0 else "Захват: кисть %d м" % int(part_radius)
+
+
+func _part_toggle_minus() -> void:
+	part_minus = not part_minus
+	part_minus_button.text = "Режим: убирать из выбора" if part_minus else "Режим: добавлять"
+
+
+func _part_reset() -> void:
+	part_sel = {}
+	_part_refresh()
+
+
+## Связные части: треугольники, которые касаются друг друга вершинами, считаются одним куском.
+func _part_build_islands(m: int) -> void:
+	var weld := {}
+	var parent: Array = []
+	var ids := {}
+	for key in part_data:
+		var d: Dictionary = part_data[key]
+		if d.m != m:
+			continue
+		var ids_of: Array = []
+		for v in d.verts:
+			var k := Vector3i(roundi(v.x * 400.0), roundi(v.y * 400.0), roundi(v.z * 400.0))
+			if not weld.has(k):
+				weld[k] = parent.size()
+				parent.append(parent.size())
+			ids_of.append(weld[k])
+		ids[key] = ids_of
+	var find := func(x: int) -> int:
+		while parent[x] != x:
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		return x
+	for key in ids:
+		var d: Dictionary = part_data[key]
+		var w: Array = ids[key]
+		for t in d.count:
+			var a: int = find.call(w[d.idx[t * 3]])
+			var b: int = find.call(w[d.idx[t * 3 + 1]])
+			var c: int = find.call(w[d.idx[t * 3 + 2]])
+			parent[b] = a
+			parent[find.call(c)] = find.call(a)
+	for key in ids:
+		var d: Dictionary = part_data[key]
+		var w: Array = ids[key]
+		var out := PackedInt32Array()
+		out.resize(d.count)
+		for t in d.count:
+			out[t] = find.call(w[d.idx[t * 3]])
+		part_islands[key] = out
+
+
+func _part_tap(screen: Vector2) -> void:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := INF
+	var hit_key := ""
+	var hit_face := -1
+	var hit_world := Vector3.ZERO
+	for key in part_data:
+		var d: Dictionary = part_data[key]
+		var mi: MeshInstance3D = d.mi
+		var local: Transform3D = mi.global_transform.affine_inverse()
+		var found: Dictionary = d.tri.intersect_ray(local * origin, (local.basis * direction).normalized())
+		if found.is_empty():
+			continue
+		var world: Vector3 = mi.global_transform * found.position
+		var dist := origin.distance_to(world)
+		if dist < best:
+			best = dist
+			hit_key = key
+			hit_face = int(found.face_index)
+			hit_world = world
+	if hit_key == "":
+		_say("Мимо объекта")
+		return
+	var picked_tris: Array = []   # [ключ, номер]
+	if part_radius <= 0.0:
+		var m: int = part_data[hit_key].m
+		if not part_islands.has(hit_key):
+			_part_build_islands(m)
+		var island: int = part_islands[hit_key][hit_face]
+		for key in part_data:
+			if part_data[key].m != m:
+				continue
+			var table: PackedInt32Array = part_islands[key]
+			for t in table.size():
+				if table[t] == island:
+					picked_tris.append([key, t])
+	else:
+		for key in part_data:
+			var d: Dictionary = part_data[key]
+			var to_world: Transform3D = d.mi.global_transform
+			for t in d.count:
+				var centre: Vector3 = (d.verts[d.idx[t * 3]] + d.verts[d.idx[t * 3 + 1]] + d.verts[d.idx[t * 3 + 2]]) / 3.0
+				if (to_world * centre).distance_to(hit_world) <= part_radius:
+					picked_tris.append([key, t])
+	for pair in picked_tris:
+		if not part_sel.has(pair[0]):
+			part_sel[pair[0]] = {}
+		if part_minus:
+			part_sel[pair[0]].erase(pair[1])
+		else:
+			part_sel[pair[0]][pair[1]] = true
+	_part_refresh()
+
+
+func _part_count() -> int:
+	var n := 0
+	for key in part_sel:
+		n += part_sel[key].size()
+	return n
+
+
+func _part_refresh() -> void:
+	for c in part_overlay.get_children():
+		c.queue_free()
+	var total := 0
+	for key in part_data:
+		total += part_data[key].count
+	for key in part_sel:
+		if part_sel[key].is_empty():
+			continue
+		var d: Dictionary = part_data[key]
+		var verts := PackedVector3Array()
+		for t in part_sel[key]:
+			for k in 3:
+				verts.append(d.verts[d.idx[t * 3 + k]])
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = verts
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		var shown := MeshInstance3D.new()
+		shown.mesh = mesh
+		var material := StandardMaterial3D.new()
+		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		material.albedo_color = Color(1.0, 0.45, 0.0, 0.6)
+		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		material.cull_mode = BaseMaterial3D.CULL_DISABLED
+		material.no_depth_test = true
+		shown.material_override = material
+		part_overlay.add_child(shown)
+		shown.global_transform = d.mi.global_transform
+	part_label.text = " Выбрано граней: %d из %d " % [_part_count(), total]
+
+
+## Новая модель из выбранных (или невыбранных) граней, в системе координат объекта.
+func _part_holder(want_selected: bool) -> Node3D:
+	var holder := Node3D.new()
+	var inverse: Transform3D = nodes[part_index].global_transform.affine_inverse()
+	var by_mesh := {}
+	for key in part_data:
+		var d: Dictionary = part_data[key]
+		if not by_mesh.has(d.m):
+			by_mesh[d.m] = {"mi": d.mi, "mesh": ArrayMesh.new()}
+		var chosen: Dictionary = part_sel.get(key, {})
+		var remap := {}
+		var verts := PackedVector3Array()
+		var normals := PackedVector3Array()
+		var uvs := PackedVector2Array()
+		var colors := PackedColorArray()
+		var indices := PackedInt32Array()
+		var arrays: Array = d.arrays
+		var src_normals = arrays[Mesh.ARRAY_NORMAL]
+		var src_uvs = arrays[Mesh.ARRAY_TEX_UV]
+		var src_colors = arrays[Mesh.ARRAY_COLOR]
+		for t in d.count:
+			if chosen.has(t) != want_selected:
+				continue
+			for k in 3:
+				var old: int = d.idx[t * 3 + k]
+				if not remap.has(old):
+					remap[old] = verts.size()
+					verts.append(d.verts[old])
+					if src_normals is PackedVector3Array and src_normals.size() > old:
+						normals.append(src_normals[old])
+					if src_uvs is PackedVector2Array and src_uvs.size() > old:
+						uvs.append(src_uvs[old])
+					if src_colors is PackedColorArray and src_colors.size() > old:
+						colors.append(src_colors[old])
+				indices.append(remap[old])
+		if indices.is_empty():
+			continue
+		var out := []
+		out.resize(Mesh.ARRAY_MAX)
+		out[Mesh.ARRAY_VERTEX] = verts
+		if normals.size() == verts.size():
+			out[Mesh.ARRAY_NORMAL] = normals
+		if uvs.size() == verts.size():
+			out[Mesh.ARRAY_TEX_UV] = uvs
+		if colors.size() == verts.size():
+			out[Mesh.ARRAY_COLOR] = colors
+		out[Mesh.ARRAY_INDEX] = indices
+		var target_mesh: ArrayMesh = by_mesh[d.m].mesh
+		target_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, out)
+		target_mesh.surface_set_material(target_mesh.get_surface_count() - 1, d.mi.mesh.surface_get_material(d.s))
+	for m in by_mesh:
+		var entry: Dictionary = by_mesh[m]
+		if entry.mesh.get_surface_count() == 0:
+			continue
+		var copy := MeshInstance3D.new()
+		copy.mesh = entry.mesh
+		copy.transform = inverse * entry.mi.global_transform
+		holder.add_child(copy)
+	return holder
+
+
+func _part_object(holder: Node3D, base: Dictionary, n: int) -> Dictionary:
+	DirAccess.make_dir_recursive_absolute("user://parts")
+	var path := "user://parts/part_%d_%d.glb" % [Time.get_ticks_msec(), n]
+	_write_glb(holder, path)
+	var entry := base.duplicate(true)
+	entry.model = -1
+	entry.glb = path
+	return entry
+
+
+func _part_commit(mode: String) -> void:
+	if _part_count() == 0:
+		_say("Сначала нажмите на нужную часть объекта")
+		return
+	var inside := _part_holder(true)
+	var outside := _part_holder(false)
+	var has_rest := outside.get_child_count() > 0
+	if mode != "keep" and not has_rest:
+		inside.free()
+		outside.free()
+		_say("Выбрана вся модель целиком: отделять нечего. Для удаления используйте «Удалить».")
+		return
+	_remember()
+	var index := part_index
+	var base: Dictionary = objects[index].duplicate(true)
+	for key in ["color", "texture", "gtex", "flat", "retex", "road", "glb"]:
+		base.erase(key)
+	base.src = -1
+	var first: Dictionary
+	var second: Dictionary = {}
+	if mode == "keep":
+		first = _part_object(inside, base, 0)
+		outside.free()
+	elif mode == "remove":
+		first = _part_object(outside, base, 0)
+		inside.free()
+	else:
+		first = _part_object(outside, base, 0)
+		second = _part_object(inside, base, 1)
+	objects[index] = first
+	nodes[index].queue_free()
+	nodes[index] = _make_node(first)
+	var show := index
+	if not second.is_empty():
+		objects.append(second)
+		nodes.append(_make_node(second))
+		show = objects.size() - 1
+	_part_end()
+	_refresh_outliner()
+	_select(show)
+	_changed()
+	_say("Готово. Эта модель теперь отдельный GLB-объект (в PWN и MAP такие не записываются, сохраняйте сцену, проект ZIP или экспорт).")
