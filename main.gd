@@ -530,6 +530,7 @@ func _build_ui() -> void:
 	_build_slots_dialog()
 	_build_check_dialog()
 	_build_fill_dialog()
+	_build_road_pick()
 	_build_popups()
 
 
@@ -3785,13 +3786,10 @@ func _build_road_ui(layer: CanvasLayer) -> void:
 ## Берёт у выбранного куска дороги размеры и направление. Саму модель (с разметкой) потом тянем по кривой.
 func _road_style(index: int, flip: bool) -> Dictionary:
 	var node: Node3D = nodes[index]
-	var has_mesh := false
-	for mi in _meshes_of(node):
-		if not mi.has_meta("placeholder"):
-			has_mesh = true
-	if not has_mesh:
+	var parts := _kept_parts(node, road_keep)
+	if parts.is_empty():
 		return {}
-	var box := _bounds(node)
+	var box := _parts_bounds(parts)
 	if box.size.x < 0.5 and box.size.z < 0.5:
 		return {}
 	var axis := 0 if box.size.x >= box.size.z else 2
@@ -3828,10 +3826,102 @@ func _road_style(index: int, flip: bool) -> Dictionary:
 	}
 
 
+static func _mat_key(m: Material) -> String:
+	if m == null:
+		return ""
+	if m.has_meta("code"):
+		return m.get_meta("code")
+	return m.resource_name
+
+
+## Части модели, у которых текстура из списка keep (пустой список: все части).
+func _kept_parts(node: Node, keep: Array) -> Array:
+	var all: Array = []
+	for c in node.get_children():
+		_template_collect(c, Transform3D.IDENTITY, all)
+	if keep.is_empty():
+		return all
+	return all.filter(func(p): return keep.has(_mat_key(p.mat)))
+
+
+static func _parts_bounds(parts: Array) -> AABB:
+	var box := AABB()
+	var first := true
+	for p in parts:
+		for v in p.arrays[Mesh.ARRAY_VERTEX]:
+			var w: Vector3 = p.xf * v
+			if first:
+				box = AABB(w, Vector3.ZERO)
+				first = false
+			else:
+				box = box.expand(w)
+	return box
+
+
+var road_keep: Array = []
+var road_pick_dialog := ConfirmationDialog.new()
+var road_pick_list := ItemList.new()
+var road_pick_codes: Array = []
+
+
+func _build_road_pick() -> void:
+	road_pick_dialog.title = "Что взять для дороги"
+	road_pick_dialog.ok_button_text = "Дальше"
+	var column := VBoxContainer.new()
+	road_pick_dialog.add_child(column)
+	var hint := Label.new()
+	hint.text = "В этом объекте несколько текстур (дорога, земля, бордюр). Отметьте только то, что нужно тянуть. Земля не отмечается."
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.custom_minimum_size = Vector2(560, 0)
+	column.add_child(hint)
+	road_pick_list.select_mode = ItemList.SELECT_MULTI
+	road_pick_list.custom_minimum_size = Vector2(560, 320)
+	road_pick_list.fixed_icon_size = Vector2i(64, 64)
+	road_pick_list.max_columns = 1
+	column.add_child(road_pick_list)
+	road_pick_dialog.confirmed.connect(_road_pick_done)
+	ui.add_child(road_pick_dialog)
+
+
+func _road_pick_done() -> void:
+	road_keep = []
+	for i in road_pick_list.get_selected_items():
+		road_keep.append(road_pick_codes[i])
+	if road_keep.is_empty():
+		_say("Ничего не отмечено, дорога отменена")
+		return
+	_road_begin_go()
+
+
 func _road_begin() -> void:
 	if selected < 0:
 		_say("Выберите кусок дороги, от которого продолжать")
 		return
+	road_keep = []
+	var o: Dictionary = objects[selected]
+	if not o.has("road"):
+		var count := {}
+		for p in _kept_parts(nodes[selected], []):
+			var key := _mat_key(p.mat)
+			var verts: PackedVector3Array = p.arrays[Mesh.ARRAY_VERTEX]
+			count[key] = count.get(key, 0) + verts.size()
+		if count.size() > 1:
+			var keys: Array = count.keys()
+			keys.sort_custom(func(a, b): return count[a] > count[b])
+			road_pick_codes = keys
+			road_pick_list.clear()
+			for key in keys:
+				var found: Array = assets.find_by_code(key)
+				var row := road_pick_list.add_item("%s   (%d вершин)" % [key.replace("|", " · "), count[key]], found[0] if not found.is_empty() else null)
+				if row == 0:
+					road_pick_list.select(0, false)
+			touches.clear()
+			road_pick_dialog.popup_centered(Vector2i(640, 520))
+			return
+	_road_begin_go()
+
+
+func _road_begin_go() -> void:
 	var o: Dictionary = objects[selected]
 	road_src = selected
 	road_flip = false
@@ -3841,9 +3931,6 @@ func _road_begin() -> void:
 			return
 		road = o.road.duplicate(true)
 	else:
-		if o.model < 0:
-			_say("Это не кусок дороги из игры. Выберите дорогу из карты.")
-			return
 		road = _road_style(selected, false)
 		if road.is_empty():
 			_say("У объекта нет модели: дорогу построить не от чего")
@@ -4079,11 +4166,19 @@ func _road_build() -> void:
 			_template_collect(scene, Transform3D.IDENTITY, template)
 			scene.free()
 	elif road_src >= 0 and not objects[road_src].has("road"):
-		for c in nodes[road_src].get_children():
-			_template_collect(c, Transform3D.IDENTITY, template)
+		template = _kept_parts(nodes[road_src], road_keep)
 		DirAccess.make_dir_recursive_absolute("user://roads")
 		var tpl_path := "user://roads/piece_%d.glb" % Time.get_ticks_msec()
-		_write_glb(_clean_copy(nodes[road_src], Transform3D.IDENTITY), tpl_path)
+		var holder := Node3D.new()
+		for part in template:
+			var piece := ArrayMesh.new()
+			piece.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, part.arrays)
+			piece.surface_set_material(0, part.mat)
+			var mesh_node := MeshInstance3D.new()
+			mesh_node.mesh = piece
+			mesh_node.transform = part.xf
+			holder.add_child(mesh_node)
+		_write_glb(holder, tpl_path)
 		road.tpl = tpl_path
 	if template.is_empty():
 		_say("Не удалось взять модель куска дороги")
@@ -4135,7 +4230,7 @@ var part_bar := PanelContainer.new()
 var part_label := Label.new()
 var part_radius_button: Button
 var part_minus_button: Button
-const PART_RADII := [0.0, 2.0, 5.0, 10.0, 25.0]
+const PART_RADII := [0.0, -1.0, 2.0, 5.0, 10.0, 25.0]
 
 
 func _build_part_ui(layer: CanvasLayer) -> void:
@@ -4207,7 +4302,7 @@ func _part_end() -> void:
 func _part_cycle_radius() -> void:
 	var at := PART_RADII.find(part_radius)
 	part_radius = PART_RADII[(at + 1) % PART_RADII.size()]
-	part_radius_button.text = "Захват: связная часть" if part_radius <= 0.0 else "Захват: кисть %d м" % int(part_radius)
+	part_radius_button.text = "Захват: связная часть" if part_radius == 0.0 else ("Захват: вся эта текстура" if part_radius < 0.0 else "Захват: кисть %d м" % int(part_radius))
 
 
 func _part_toggle_minus() -> void:
@@ -4286,7 +4381,14 @@ func _part_tap(screen: Vector2) -> void:
 		_say("Мимо объекта")
 		return
 	var picked_tris: Array = []   # [ключ, номер]
-	if part_radius <= 0.0:
+	if part_radius < 0.0:
+		var want := _mat_key(part_data[hit_key].mi.mesh.surface_get_material(part_data[hit_key].s))
+		for key in part_data:
+			var d: Dictionary = part_data[key]
+			if _mat_key(d.mi.mesh.surface_get_material(d.s)) == want:
+				for t in d.count:
+					picked_tris.append([key, t])
+	elif part_radius == 0.0:
 		var m: int = part_data[hit_key].m
 		if not part_islands.has(hit_key):
 			_part_build_islands(m)
