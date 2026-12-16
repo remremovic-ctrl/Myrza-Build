@@ -383,6 +383,8 @@ func _build_ui() -> void:
 		[],
 		["Выделить всё", _select_all],
 		["Выделить ту же модель", _select_same],
+		["Выбор: целый объект / только часть (нажал - взял кусок)", _toggle_part_pick],
+		["Часть: захват (связная / вся текстура / кисть)", _cycle_part_grab],
 		["Снять выделение", _select.bind(-1)],
 		[],
 		["Копировать код выбранного", _copy_code],
@@ -3723,6 +3725,9 @@ func _tap(screen: Vector2) -> void:
 	if multi:
 		_toggle(index)
 		return
+	if part_pick and index >= 0 and not double:
+		_part_quick(index, screen)
+		return
 	_select(index)
 	if double:
 		_focus()
@@ -4287,6 +4292,40 @@ func _part_begin() -> void:
 	part_bar.visible = true
 	_part_refresh()
 	_say("Выбор части: нажимайте на нужный кусок объекта. «Захват» меняет размер: связная часть или кисть в метрах.")
+
+
+var part_pick := false
+
+
+func _toggle_part_pick() -> void:
+	part_pick = not part_pick
+	_say("Выбор ТОЛЬКО ЧАСТИ: ВКЛ. Нажатие по объекту отделяет и выбирает тот кусок, на который нажали (двойное нажатие: объект целиком)." if part_pick else "Выбор: целый объект")
+
+
+func _cycle_part_grab() -> void:
+	_part_cycle_radius()
+	_say(part_radius_button.text)
+
+
+## Нажатие в режиме «только часть»: отделяет кусок под пальцем в свой объект и выбирает его.
+func _part_quick(index: int, screen: Vector2) -> void:
+	_select(index)
+	_part_begin()
+	if not part_mode:
+		return
+	_part_tap(screen)
+	var total := 0
+	for key in part_data:
+		total += part_data[key].count
+	var chosen := _part_count()
+	if chosen == 0:
+		_part_end()
+		return
+	if chosen >= total:
+		_part_end()
+		_say("Объект цельный, выбран целиком. Попробуйте «Захват: вся текстура» или кисть.")
+		return
+	_part_commit("split")
 
 
 func _part_end() -> void:
