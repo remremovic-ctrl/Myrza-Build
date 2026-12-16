@@ -410,7 +410,7 @@ func _build_ui() -> void:
 		["Приставить сверху", _attach.bind(Vector3(0, 0, 1))],
 		["Заменить модель...", _open_replace],
 		[],
-		["Скачать выбранное в ZIP (править и вернуть)...", func(): _ask_file(true, ["*.zip"], _download_picked)],
+		["Скачать выбранное в ZIP (править и вернуть)...", func(): _ask_file(true, ["*.zip"], _download_picked, "myrza_object.zip")],
 		["Заменить выбранное обновлённым (ZIP/GLB)...", func(): _ask_file(false, ["*.zip*,*.glb"], _replace_from_file)],
 		[],
 		["Скрыть", _hide],
@@ -723,18 +723,22 @@ func _move_screen(direction: Vector2) -> void:
 	_move_by(Vector3(direction.x, direction.y, 0).rotated(Vector3(0, 0, 1), turn) * step)
 
 
-func _show_dialog(mode: int, filters: Array, action: Callable) -> void:
+func _show_dialog(mode: int, filters: Array, action: Callable, default_name := "") -> void:
 	touches.clear()
 	dialog_action = action
 	dialog.file_mode = mode
 	dialog.filters = PackedStringArray(filters)
+	if mode == FileDialog.FILE_MODE_SAVE_FILE:
+		# Заранее вписываем имя: пустое имя давало скрытый файл ".zip".
+		var ext := str(filters[0]).get_extension() if filters.size() > 0 else ""
+		dialog.current_file = default_name if default_name != "" else ("myrza." + ext if ext != "" and not ext.contains(",") else "myrza")
 	if OS.get_name() == "Android" and not dialog.current_dir.begins_with("/storage"):
 		dialog.current_dir = "/storage/emulated/0"
 	dialog.popup_centered_ratio(0.9)
 
 
-func _ask_file(save: bool, filters: Array, action: Callable) -> void:
-	_show_dialog(FileDialog.FILE_MODE_SAVE_FILE if save else FileDialog.FILE_MODE_OPEN_FILE, filters, action)
+func _ask_file(save: bool, filters: Array, action: Callable, default_name := "") -> void:
+	_show_dialog(FileDialog.FILE_MODE_SAVE_FILE if save else FileDialog.FILE_MODE_OPEN_FILE, filters, action, default_name)
 
 
 func _unless_dirty(question: String, action: Callable) -> void:
@@ -1947,7 +1951,13 @@ func _download_now(path: String) -> void:
 		_say("ZIP не записался: нет доступа к папке или нет места. Выберите другую папку.")
 		return
 	var kb := int(FileAccess.get_file_as_bytes(path).size() / 1024)
-	_say("Объект скачан: %s (%d КБ). Измените model.glb и верните через «Заменить выбранное обновлённым»." % [path, kb])
+	var copy_note := ""
+	var copy_dir := BACKUP_DIR.get_base_dir().path_join("objects")
+	if OS.get_name() == "Android" and DirAccess.make_dir_recursive_absolute(copy_dir) == OK:
+		var copy_path := copy_dir.path_join(path.get_file())
+		if DirAccess.copy_absolute(path, copy_path) == OK:
+			copy_note = "\nКопия: " + copy_path
+	_say("Объект скачан: %s (%d КБ). Измените model.glb и верните через «Заменить выбранное обновлённым».%s" % [path, kb, copy_note])
 
 
 func _replace_from_file(path: String) -> void:
