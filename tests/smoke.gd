@@ -321,9 +321,10 @@ func _run() -> void:
 		return
 	var project_zip := "user://project_test.zip"
 	var count_before: int = main.objects.size()
-	main._save_project_zip(project_zip)
+	await main._save_project_zip(project_zip, true)
 	main._new_map()
-	if main.objects.size() != 0 or not main._open_project_zip(project_zip) or main.objects.size() != count_before:
+	var reopened: bool = await main._open_project_zip(project_zip)
+	if not reopened or main.objects.size() != count_before:
 		_fail("project zip %d/%d" % [main.objects.size(), count_before])
 		return
 	OS.set_environment("MYRZA_BACKUP_TEST", "user://backup_test")

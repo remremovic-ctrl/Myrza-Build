@@ -335,7 +335,8 @@ func _build_ui() -> void:
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
 		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
 		["Сохранить", _save],
-		["Сохранить проект в ZIP...", func(): _ask_file(true, ["*.zip"], _save_project_zip)],
+		["Сохранить проект в ZIP (с моделями игры)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(true))],
+		["Сохранить проект в ZIP (лёгкий, без моделей)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(false))],
 		["Сохранить версию (слот)", _save_version],
 		["Проверка карты...", _check_map],
 		["Последние карты и версии...", _show_slots],
@@ -1920,7 +1921,7 @@ func _add_from_file(path: String) -> void:
 func _open_file(path: String) -> void:
 	var kind := path.get_extension().to_lower()
 	if kind.begins_with("zip"):
-		if _open_project_zip(path):
+		if await _open_project_zip(path):
 			return
 		_import_zip(path)
 		return
@@ -2209,10 +2210,13 @@ func _apply_loaded(content: String) -> void:
 # ---------- проект в ZIP ----------
 
 ## Всё своё (сцена, дороги, свои GLB и картинки) в одном ZIP. Модели игры остаются в приложении.
-func _save_project_zip(path: String) -> void:
+func _save_project_zip(path: String, with_game := true) -> void:
 	if objects.is_empty():
 		_say("Карта пуста: нечего сохранять")
 		return
+	if project_busy:
+		return
+	project_busy = true
 	if not path.to_lower().ends_with(".zip"):
 		path += ".zip"
 	var data: Dictionary = JSON.parse_string(_scene_json())
@@ -2235,10 +2239,56 @@ func _save_project_zip(path: String) -> void:
 	packer.start_file("project.json")
 	packer.write_file(JSON.stringify(data).to_utf8_buffer())
 	packer.close_file()
-	packer.close()
 	count = stored.size()
+	var game_files := 0
+	if with_game:
+		packer.compression_level = 1
+		var list: Array = []
+		var total := 0
+		_list_files(GameAssets.IMPORTS, list)
+		for file_path in list:
+			total += _file_size(file_path)
+		var done := 0
+		var shown := Time.get_ticks_msec()
+		for file_path in list:
+			if file_path.get_file() == ".done":
+				continue
+			var inner: String = "game/" + file_path.trim_prefix(GameAssets.IMPORTS + "/")
+			var source := FileAccess.open(file_path, FileAccess.READ)
+			if source == null:
+				continue
+			packer.start_file(inner)
+			while not source.eof_reached():
+				var chunk := source.get_buffer(8 * 1024 * 1024)
+				if chunk.is_empty():
+					break
+				packer.write_file(chunk)
+				done += chunk.size()
+				if Time.get_ticks_msec() - shown > 300:
+					shown = Time.get_ticks_msec()
+					_say("Сохраняю проект в ZIP: %d%% (%d из %d МБ)" % [int(100.0 * done / maxi(total, 1)), done / 1048576, total / 1048576])
+					await get_tree().process_frame
+			packer.close_file()
+			game_files += 1
+	packer.close()
+	project_busy = false
 	dirty = false
-	_say("Проект сохранён: %s\nОбъектов: %d, своих файлов внутри: %d.\nОткройте этот ZIP через «Открыть карту», чтобы продолжить." % [path, objects.size(), count])
+	_say("Проект сохранён: %s\nОбъектов: %d, своих файлов: %d, файлов игры: %d.\nОткройте этот ZIP через «Открыть карту», чтобы продолжить." % [path, objects.size(), count, game_files])
+
+
+var project_busy := false
+
+
+func _file_size(path: String) -> int:
+	var f := FileAccess.open(path, FileAccess.READ)
+	return f.get_length() if f else 0
+
+
+func _list_files(folder: String, out: Array) -> void:
+	for file_name in DirAccess.get_files_at(folder):
+		out.append(folder.path_join(file_name))
+	for sub in DirAccess.get_directories_at(folder):
+		_list_files(folder.path_join(sub), out)
 
 
 func _pack_file(packer: ZIPPacker, stored: Dictionary, source: String) -> String:
@@ -2269,13 +2319,36 @@ func _open_project_zip(path: String) -> bool:
 	if not (data is Dictionary) or not data.has("myrza_project"):
 		return false
 	var folder := "user://projects/" + path.get_file().get_basename().validate_filename()
-	for e in entries:
+	var restored_game := false
+	var shown := Time.get_ticks_msec()
+	for n in entries.size():
+		var e: Array = entries[n]
 		var inner: String = str(e[6]).replace("\\", "/")
-		if not inner.begins_with("files/") or inner.contains(".."):
+		if inner.contains("..") or inner.is_absolute_path():
 			continue
-		var out := folder.path_join(inner)
+		var out := ""
+		if inner.begins_with("files/"):
+			out = folder.path_join(inner)
+		elif inner.begins_with("game/"):
+			out = GameAssets.IMPORTS.path_join(inner.trim_prefix("game/"))
+			restored_game = true
+			if FileAccess.file_exists(out) and _file_size(out) == int(e[4]):
+				continue
+		else:
+			continue
 		DirAccess.make_dir_recursive_absolute(out.get_base_dir())
 		_extract(e, out)
+		if Time.get_ticks_msec() - shown > 300:
+			shown = Time.get_ticks_msec()
+			_say("Открываю проект: %d из %d" % [n, entries.size()])
+			await get_tree().process_frame
+	if restored_game:
+		_say("Подключаю модели игры...")
+		var worker := Thread.new()
+		worker.start(assets.merge_imports)
+		while worker.is_alive():
+			await get_tree().create_timer(0.1).timeout
+		worker.wait_to_finish()
 	for c in data.objects:
 		for field in ["glb", "texture"]:
 			if c.has(field) and str(c[field]).begins_with("files/"):
