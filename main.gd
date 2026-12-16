@@ -537,6 +537,7 @@ func _build_ui() -> void:
 	_build_fill_dialog()
 	_build_road_pick()
 	_build_surf_dialog()
+	_build_replace_dialog()
 	_build_popups()
 
 
@@ -1996,6 +1997,45 @@ func _replace_from_file(path: String) -> void:
 	if glb == "":
 		_say("В файле нет GLB-модели")
 		return
+	# Такие же объекты на карте (все ворота, все заборы...): спрашиваем, менять ли и их.
+	var twins: Array = []
+	if picked.size() == 1 and meta.get("single", true):
+		var base: Dictionary = objects[picked[0]]
+		for j in objects.size():
+			if j == picked[0] or j >= nodes.size():
+				continue
+			var other: Dictionary = objects[j]
+			if (base.model >= 0 and other.model == base.model) or (base.model < 0 and other.model < 0 and other.get("glb", "") == base.get("glb", "") and other.get("glb", "") != ""):
+				twins.append(j)
+	replace_glb = glb
+	replace_meta = meta
+	replace_twins = twins
+	if twins.is_empty():
+		_replace_apply(false)
+		return
+	touches.clear()
+	replace_dialog.dialog_text = "На карте есть ещё %d таких же объектов (та же модель). Заменить их всех на новый вариант, каждый на своём месте?" % twins.size()
+	replace_dialog.popup_centered()
+
+
+var replace_glb := ""
+var replace_meta := {}
+var replace_twins: Array = []
+var replace_dialog := ConfirmationDialog.new()
+
+
+func _build_replace_dialog() -> void:
+	replace_dialog.title = "Заменить всех?"
+	replace_dialog.ok_button_text = "Да, всех"
+	replace_dialog.cancel_button_text = "Нет, только этот"
+	replace_dialog.confirmed.connect(func(): _replace_apply(true))
+	replace_dialog.canceled.connect(func(): _replace_apply(false))
+	ui.add_child(replace_dialog)
+
+
+func _replace_apply(all: bool) -> void:
+	var glb := replace_glb
+	var meta := replace_meta
 	var o := {"model": -1, "glb": glb, "src": -1, "scale": 1.0, "rot": Vector3.ZERO, "pos": _to_gta(_spawn_point())}
 	if not picked.is_empty():
 		o.pos = _to_gta(_picked_center())
@@ -2010,8 +2050,14 @@ func _replace_from_file(path: String) -> void:
 			o.rot = Vector3(meta.rot[0], meta.rot[1], meta.rot[2])
 			o.scale = float(meta.get("scale", 1.0))
 	_remember()
-	var removed := picked.size()
+	var made: Array = [o]
 	var order: Array = picked.duplicate()
+	if all:
+		for j in replace_twins:
+			var old: Dictionary = objects[j]
+			made.append({"model": -1, "glb": glb, "src": -1, "scale": old.get("scale", 1.0), "rot": old.rot, "pos": old.pos})
+			order.append(j)
+	var removed := order.size()
 	order.sort()
 	order.reverse()
 	for i in order:
@@ -2019,12 +2065,13 @@ func _replace_from_file(path: String) -> void:
 		nodes[i].queue_free()
 		nodes.remove_at(i)
 	picked = []
-	objects.append(o)
-	nodes.append(_make_node(o))
-	selected = objects.size() - 1
+	for item in made:
+		objects.append(item)
+		nodes.append(_make_node(item))
+	selected = objects.size() - made.size()
 	_refresh_outliner()
 	_select(selected)
-	_say("Объект заменён на том же месте (убрано старых: %d). Вернуть: ↶" % removed)
+	_say("Заменено: %d. Остальное на местах. Вернуть: ↶" % removed)
 
 
 # ---------- земля и дороги: выровнять вид ----------

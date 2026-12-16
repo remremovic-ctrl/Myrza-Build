@@ -326,6 +326,9 @@ func _run() -> void:
 		return
 	main._select(pick_index)
 	main._replace_from_file("user://dl_test.zip")
+	if main.replace_dialog.visible:
+		main.replace_dialog.hide()
+		main._replace_apply(false)
 	if main.objects.size() != count_obj or main.objects.back().model != -1 or main.objects.back().pos.distance_to(pos_before) > 0.01:
 		_fail("replace object")
 		return
