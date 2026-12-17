@@ -373,6 +373,22 @@ func _run() -> void:
 	if not reopened or main.objects.size() != count_before:
 		_fail("project zip %d/%d" % [main.objects.size(), count_before])
 		return
+	# соседние, копия подряд, линейка
+	main.picked = [0]
+	main.selected = 0
+	var n0: int = main.objects.size()
+	main._select_neighbours()
+	main._copy_chain(1.0)
+	if main.objects.size() <= n0 or main._picked_box().size == Vector3.ZERO:
+		_fail("chain copy")
+		return
+	main._toggle_ruler()
+	main.ruler_pts = [Vector3(0, 0, 0), Vector3(3, 1, 4)]
+	main._ruler_update()
+	if not main.ruler_info.text.begins_with("Последний") or main.ruler_root.get_child_count() != 1:
+		_fail("ruler")
+		return
+	main._toggle_ruler()
 	OS.set_environment("MYRZA_BACKUP_TEST", "user://backup_test")
 	main._mirror_backup(true)
 	if not FileAccess.file_exists("user://backup_test/autosave.json") or not DirAccess.dir_exists_absolute("user://backup_test/slots"):

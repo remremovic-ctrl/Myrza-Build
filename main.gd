@@ -329,6 +329,7 @@ func _build_ui() -> void:
 	layer.add_child(ui)
 	_build_fly_ui(layer)
 	_build_road_ui(layer)
+	_build_ruler_ui(layer)
 	_build_part_ui(layer)
 	paint_bar.visible = false
 	paint_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
@@ -404,6 +405,11 @@ func _build_ui() -> void:
 		["Копия", _copy_selected],
 		["Удалить", _delete],
 		["Копировать рядом...", _open_array],
+		["Выделить соседние (бордюры, обочины)", _select_neighbours],
+		["Радиус соседних: сменить", _cycle_neighbor_r],
+		["Копия подряд вперёд (с боковыми)", _copy_chain.bind(1.0)],
+		["Копия подряд назад (с боковыми)", _copy_chain.bind(-1.0)],
+		["Размер выбранного (написать)", _say_size],
 		["Приставить +X", _attach.bind(Vector3(1, 0, 0))],
 		["Приставить −X", _attach.bind(Vector3(-1, 0, 0))],
 		["Приставить +Y", _attach.bind(Vector3(0, 1, 0))],
@@ -447,6 +453,7 @@ func _build_ui() -> void:
 		["Перейти к координатам...", _open_goto],
 		[],
 		["Ровные цвета на всей карте вкл/выкл (без пятен)", _toggle_flat_all],
+		["Линейка вкл/выкл", _toggle_ruler],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
 		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
 		[],
@@ -891,6 +898,9 @@ func _update_properties() -> void:
 		return
 	var o: Dictionary = objects[selected]
 	name_label.text = _title(o) if picked.size() < 2 else "Выбрано: %d" % picked.size()
+	var box := _picked_box()
+	if box.size != Vector3.ZERO:
+		name_label.text += "  [%s]" % _size_text(box)
 	var p: Vector3 = o.pos
 	var r: Vector3 = o.rot
 	var values := [p.x, p.y, p.z, r.x, r.y, r.z, o.get("scale", 1.0)]
@@ -4092,6 +4102,9 @@ func _tap(screen: Vector2) -> void:
 	var double := now - last_tap < 350 and screen.distance_to(last_tap_pos) < 30.0
 	last_tap = now
 	last_tap_pos = screen
+	if ruler_mode:
+		_ruler_add(screen)
+		return
 	if road_mode:
 		_road_add(screen)
 		return
@@ -5166,3 +5179,262 @@ func _part_commit(mode: String) -> void:
 	_select(show)
 	_changed()
 	_say("Готово. Эта модель теперь отдельный GLB-объект (в PWN и MAP такие не записываются, сохраняйте сцену, проект ZIP или экспорт).")
+
+
+# ---------- соседние объекты и копия подряд ----------
+
+var neighbor_r := 2.0
+
+
+func _world_aabb(i: int) -> AABB:
+	var node: Node3D = nodes[i]
+	var b := _bounds(node)
+	var xf := node.global_transform
+	var out := AABB()
+	var first := true
+	for k in 8:
+		var p: Vector3 = xf * b.get_endpoint(k)
+		if first:
+			out = AABB(p, Vector3.ZERO)
+			first = false
+		else:
+			out = out.expand(p)
+	return out
+
+
+func _picked_box() -> AABB:
+	var out := AABB()
+	var first := true
+	for i in picked:
+		if i < 0 or i >= nodes.size():
+			continue
+		var b := _world_aabb(i)
+		out = b if first else out.merge(b)
+		first = false
+	return out
+
+
+func _size_text(box: AABB) -> String:
+	return "%.1f × %.1f × выс %.1f м" % [box.size.x, box.size.z, box.size.y]
+
+
+func _say_size() -> void:
+	var box := _picked_box()
+	if box.size == Vector3.ZERO:
+		_say("Сначала выберите объект")
+		return
+	_say("Размер: ширина X %.2f, длина Y %.2f, высота %.2f м" % [box.size.x, box.size.z, box.size.y])
+
+
+func _cycle_neighbor_r() -> void:
+	var list := [1.0, 2.0, 4.0, 8.0]
+	var k := list.find(neighbor_r)
+	neighbor_r = list[(k + 1) % list.size()]
+	_say("Радиус соседних: %.0f м" % neighbor_r)
+
+
+func _select_neighbours() -> void:
+	if picked.is_empty():
+		_say("Сначала выберите кусок дороги")
+		return
+	var core := _picked_box()
+	var side: float = maxf(core.size.x, core.size.z)
+	var limit: float = minf(maxf(side * 3.0, 30.0), 120.0)
+	var zone := AABB(core.position - Vector3(neighbor_r, 1000.0, neighbor_r), core.size + Vector3(neighbor_r * 2.0, 2000.0, neighbor_r * 2.0))
+	var added := 0
+	for j in nodes.size():
+		if picked.has(j) or not nodes[j].visible:
+			continue
+		var b := _world_aabb(j)
+		if maxf(b.size.x, b.size.z) > limit:
+			continue
+		if zone.intersects(b):
+			picked.append(j)
+			added += 1
+	_refresh_selection()
+	_say("Добавлено соседних: %d (радиус %.0f м). Лишнее уберите кнопкой «Несколько»" % [added, neighbor_r])
+
+
+## Копия выбранной группы вплотную по длинной оси; копии становятся выбором.
+func _copy_chain(dir: float) -> void:
+	if picked.is_empty():
+		return
+	var box := _picked_box()
+	var along_x: bool = box.size.x >= box.size.z
+	var shift: float = (box.size.x if along_x else box.size.z) * dir
+	var copies: Array = []
+	for i in picked:
+		var o: Dictionary = objects[i].duplicate(true)
+		if along_x:
+			o.pos.x += shift
+		else:
+			o.pos.y -= shift
+		o.src = -1
+		copies.append(o)
+	_append_many(copies)
+	_say("Копия %s (%.1f м). Нажмите ещё раз - продолжит дальше" % ["вперёд" if dir > 0.0 else "назад", absf(shift)])
+
+
+# ---------- линейка ----------
+
+var ruler_mode := false
+var ruler_pts: Array = []
+var ruler_bar := PanelContainer.new()
+var ruler_info := Label.new()
+var ruler_mesh := MeshInstance3D.new()
+var ruler_root := Node3D.new()
+
+
+func _build_ruler_ui(layer: CanvasLayer) -> void:
+	ruler_bar.visible = false
+	ruler_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	ruler_bar.position.y = 56
+	var col := VBoxContainer.new()
+	ruler_bar.add_child(col)
+	ruler_info.text = "Линейка: нажмите первую точку"
+	ruler_info.add_theme_font_size_override("font_size", 16)
+	col.add_child(ruler_info)
+	var row := HBoxContainer.new()
+	col.add_child(row)
+	_button(row, "Назад", _ruler_undo)
+	_button(row, "Сброс", _ruler_reset)
+	_button(row, "Выход", _toggle_ruler)
+	layer.add_child(ruler_bar)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(0.1, 0.9, 1.0)
+	m.no_depth_test = true
+	ruler_mesh.material_override = m
+	ruler_mesh.mesh = ImmediateMesh.new()
+	add_child(ruler_mesh)
+	add_child(ruler_root)
+
+
+func _toggle_ruler() -> void:
+	ruler_mode = not ruler_mode
+	ruler_bar.visible = ruler_mode
+	if ruler_mode:
+		road_mode = false
+		road_bar.visible = false
+		_ruler_reset()
+		_say("Линейка: нажимайте точки (липнет к углам)")
+	else:
+		_ruler_clear_view()
+
+
+func _ruler_reset() -> void:
+	ruler_pts = []
+	_ruler_update()
+
+
+func _ruler_undo() -> void:
+	if not ruler_pts.is_empty():
+		ruler_pts.pop_back()
+	_ruler_update()
+
+
+func _ruler_clear_view() -> void:
+	(ruler_mesh.mesh as ImmediateMesh).clear_surfaces()
+	for c in ruler_root.get_children():
+		c.queue_free()
+
+
+## Точка на поверхности; притягивается к ближайшей вершине (до 0.8 м).
+func _ruler_point(screen: Vector2) -> Variant:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := -1.0
+	var best_i := -1
+	for i in nodes.size():
+		var d := _hit(i, screen)
+		if d >= 0.0 and (best < 0.0 or d < best):
+			best = d
+			best_i = i
+	if best < 0.0:
+		return Plane(Vector3.UP, 0.0).intersects_ray(origin, direction)
+	var point: Vector3 = origin + direction * best
+	var snap_to := 0.8
+	var near: Vector3 = point
+	var near_d := snap_to
+	for mi in _meshes_of(nodes[best_i]):
+		if not mi.mesh.has_meta("tri"):
+			continue
+		var tri = mi.mesh.get_meta("tri")
+		var xf: Transform3D = mi.global_transform
+		var local: Vector3 = xf.affine_inverse() * point
+		var faces: PackedVector3Array = tri.get_faces()
+		if faces.size() > 600000:
+			continue
+		var reach: float = snap_to / maxf(xf.basis.get_scale().x, 0.01)
+		for v in faces:
+			if absf(v.x - local.x) > reach or absf(v.z - local.z) > reach:
+				continue
+			var w: Vector3 = xf * v
+			var dd := w.distance_to(point)
+			if dd < near_d:
+				near_d = dd
+				near = w
+	return near
+
+
+func _ruler_add(screen: Vector2) -> void:
+	var p = _ruler_point(screen)
+	if p == null:
+		_say("Мимо земли")
+		return
+	ruler_pts.append(p)
+	_ruler_update()
+
+
+func _seg_text(a: Vector3, b: Vector3) -> String:
+	var d := b - a
+	var flat := Vector2(d.x, d.z).length()
+	return "%.2f м (ширина X %.2f, длина Y %.2f, высота %.2f, по земле %.2f)" % [d.length(), absf(d.x), absf(d.z), absf(d.y), flat]
+
+
+func _ruler_update() -> void:
+	var im: ImmediateMesh = ruler_mesh.mesh
+	im.clear_surfaces()
+	for c in ruler_root.get_children():
+		c.queue_free()
+	if ruler_pts.is_empty():
+		ruler_info.text = "Линейка: нажмите первую точку"
+		return
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	var total := 0.0
+	for k in ruler_pts.size():
+		var p: Vector3 = ruler_pts[k]
+		im.surface_add_vertex(p)
+		im.surface_add_vertex(p + Vector3(0, 2.0, 0))
+		if k > 0:
+			var q: Vector3 = ruler_pts[k - 1]
+			im.surface_add_vertex(q)
+			im.surface_add_vertex(p)
+			var c1 := Vector3(p.x, q.y, q.z)
+			var c2 := Vector3(p.x, q.y, p.z)
+			im.surface_add_vertex(q)
+			im.surface_add_vertex(c1)
+			im.surface_add_vertex(c1)
+			im.surface_add_vertex(c2)
+			im.surface_add_vertex(c2)
+			im.surface_add_vertex(p)
+			total += q.distance_to(p)
+			var lab := Label3D.new()
+			lab.text = "%.2f м" % q.distance_to(p)
+			lab.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			lab.fixed_size = true
+			lab.pixel_size = 0.0012
+			lab.no_depth_test = true
+			lab.modulate = Color(1, 1, 0.3)
+			lab.outline_size = 8
+			lab.position = (q + p) * 0.5 + Vector3(0, 0.5, 0)
+			ruler_root.add_child(lab)
+	im.surface_end()
+	if ruler_pts.size() == 1:
+		ruler_info.text = "Точка 1 есть. Нажмите вторую"
+	else:
+		var last: Vector3 = ruler_pts.back()
+		var prev: Vector3 = ruler_pts[ruler_pts.size() - 2]
+		ruler_info.text = "Последний: " + _seg_text(prev, last)
+		if ruler_pts.size() > 2:
+			ruler_info.text += "\nВсего: %.2f м" % total
