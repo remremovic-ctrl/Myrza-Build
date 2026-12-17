@@ -167,6 +167,7 @@ func _ready() -> void:
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
 		collision_mode = config.get_value("main", "collision", 1)
+		glb_single = config.get_value("main", "glb_single", true)
 		flat_all = config.get_value("main", "flat_all", false)
 		load_radius = config.get_value("main", "load_radius", 250.0)
 		assets.zips = config.get_value("main", "zips", [])
@@ -370,6 +371,7 @@ func _build_ui() -> void:
 		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
 		["Экспорт выделенного в GLB...", func(): _ask_file(true, ["*.glb"], _export_picked)],
 		["Коллизия в GLB: переключить", _cycle_collision],
+		["GLB карты: один файл / по частям", _toggle_glb_single],
 		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
 		[],
 		["Статистика карты", _statistics],
@@ -3462,6 +3464,15 @@ func _clean_copy(source: Node3D, place: Transform3D) -> Node3D:
 const COLLISION_NAMES := ["нет", "из COL игры", "из COL, иначе из самой модели"]
 
 
+var glb_single := true
+
+
+func _toggle_glb_single() -> void:
+	glb_single = not glb_single
+	_set_config("glb_single", glb_single)
+	_say("GLB карты: ОДИН файл (большая карта может не влезть в память телефона)" if glb_single else "GLB карты: по частям, если большая (надёжнее)")
+
+
 func _cycle_collision() -> void:
 	collision_mode = (collision_mode + 1) % 3
 	_set_config("collision", collision_mode)
@@ -3591,7 +3602,7 @@ func _export_map_now(path: String) -> void:
 		if not was_ready:
 			_release_model(m)
 		done += 1
-		if weight > part_budget and done < models.size():
+		if not glb_single and weight > part_budget and done < models.size():
 			failed += await _flush_map_part(root, path, made.size() + 1, true)
 			made.append(1)
 			root = Node3D.new()
