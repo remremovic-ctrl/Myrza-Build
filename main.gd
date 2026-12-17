@@ -2007,33 +2007,74 @@ func _replace_from_file(path: String) -> void:
 			var other: Dictionary = objects[j]
 			if (base.model >= 0 and other.model == base.model) or (base.model < 0 and other.model < 0 and other.get("glb", "") == base.get("glb", "") and other.get("glb", "") != ""):
 				twins.append(j)
+	var sims: Array = []
+	if picked.size() == 1 and meta.get("single", true) and objects[picked[0]].model >= 0:
+		var stem := _name_stem(_model_name(objects[picked[0]].model))
+		if stem.length() >= 3:
+			for j in objects.size():
+				if j == picked[0] or twins.has(j) or j >= nodes.size() or objects[j].model < 0:
+					continue
+				if objects[j].model != objects[picked[0]].model and _name_stem(_model_name(objects[j].model)) == stem:
+					sims.append(j)
 	replace_glb = glb
 	replace_meta = meta
 	replace_twins = twins
-	if twins.is_empty():
-		_replace_apply(false)
+	replace_sims = sims
+	if twins.is_empty() and sims.is_empty():
+		_replace_apply(0)
 		return
 	touches.clear()
-	replace_dialog.dialog_text = "На карте есть ещё %d таких же объектов (та же модель). Заменить их всех на новый вариант, каждый на своём месте?" % twins.size()
-	replace_dialog.popup_centered()
+	var text := ""
+	if not twins.is_empty():
+		text += "Таких же объектов (та же модель): %d.\n" % twins.size()
+	if not sims.is_empty():
+		var names := {}
+		for j in sims:
+			names[_model_name(objects[j].model)] = true
+		var shown: Array = names.keys()
+		text += "Похожих по названию: %d шт. (%s%s).\nОни станут точной копией нового варианта (форма тоже поменяется).\n" % [sims.size(), ", ".join(shown.slice(0, 5)), "..." if shown.size() > 5 else ""]
+	replace_dialog.dialog_text = text + "Что заменить?"
+	replace_dialog.get_ok_button().visible = not twins.is_empty()
+	replace_sim_button.visible = not sims.is_empty()
+	replace_sim_button.text = "Все + похожие по названию (%d)" % (twins.size() + sims.size())
+	replace_dialog.popup_centered(Vector2i(560, 0))
 
 
 var replace_glb := ""
 var replace_meta := {}
 var replace_twins: Array = []
 var replace_dialog := ConfirmationDialog.new()
+var replace_sims: Array = []
+var replace_sim_button: Button
+
+
+func _model_name(model: int) -> String:
+	return str(assets.defs[model][0]) if assets.defs.has(model) else ""
+
+
+## Название без номера на конце: забор_01, забор_02 -> забор.
+func _name_stem(name: String) -> String:
+	var stem := name.to_lower()
+	while stem.length() > 0 and (stem[stem.length() - 1].is_valid_int() or stem[stem.length() - 1] in ["_", "-", " "]):
+		stem = stem.substr(0, stem.length() - 1)
+	return stem
 
 
 func _build_replace_dialog() -> void:
 	replace_dialog.title = "Заменить всех?"
-	replace_dialog.ok_button_text = "Да, всех"
+	replace_dialog.ok_button_text = "Да, таких же"
 	replace_dialog.cancel_button_text = "Нет, только этот"
-	replace_dialog.confirmed.connect(func(): _replace_apply(true))
-	replace_dialog.canceled.connect(func(): _replace_apply(false))
+	replace_dialog.confirmed.connect(func(): _replace_apply(1))
+	replace_dialog.canceled.connect(func(): _replace_apply(0))
+	replace_sim_button = replace_dialog.add_button("Все + похожие", false, "sims")
+	replace_dialog.custom_action.connect(func(action: StringName):
+		if action == "sims":
+			replace_dialog.hide()
+			_replace_apply(2))
 	ui.add_child(replace_dialog)
 
 
-func _replace_apply(all: bool) -> void:
+func _replace_apply(mode: int) -> void:
 	var glb := replace_glb
 	var meta := replace_meta
 	var o := {"model": -1, "glb": glb, "src": -1, "scale": 1.0, "rot": Vector3.ZERO, "pos": _to_gta(_spawn_point())}
@@ -2052,11 +2093,15 @@ func _replace_apply(all: bool) -> void:
 	_remember()
 	var made: Array = [o]
 	var order: Array = picked.duplicate()
-	if all:
-		for j in replace_twins:
-			var old: Dictionary = objects[j]
-			made.append({"model": -1, "glb": glb, "src": -1, "scale": old.get("scale", 1.0), "rot": old.rot, "pos": old.pos})
-			order.append(j)
+	var extra: Array = []
+	if mode >= 1:
+		extra.append_array(replace_twins)
+	if mode >= 2:
+		extra.append_array(replace_sims)
+	for j in extra:
+		var old: Dictionary = objects[j]
+		made.append({"model": -1, "glb": glb, "src": -1, "scale": old.get("scale", 1.0), "rot": old.rot, "pos": old.pos})
+		order.append(j)
 	var removed := order.size()
 	order.sort()
 	order.reverse()
