@@ -1055,6 +1055,8 @@ func _queue_models(reach: float) -> void:
 func _process(delta: float) -> void:
 	if flying:
 		_fly_step(delta)
+	if exporting:
+		return
 	var reach := _reach()
 	if stream_dirty or target.distance_to(stream_center) > stream_reach * 0.25 or reach > stream_reach * 1.25:
 		_queue_models(reach)
@@ -3428,7 +3430,7 @@ func _save_map(path: String, kind: String) -> void:
 		dirty = false
 
 
-func _write_glb(root: Node3D, path: String) -> void:
+func _write_glb(root: Node3D, path: String) -> int:
 	var doc := GLTFDocument.new()
 	var state := GLTFState.new()
 	add_child(root)
@@ -3440,6 +3442,7 @@ func _write_glb(root: Node3D, path: String) -> void:
 			error = doc.write_to_filesystem(state, path)
 	root.queue_free()
 	_say("Сохранено: " + path if error == OK else "Ошибка GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
+	return error
 
 
 ## Копирует только меши (без подписей и заглушек) в новый узел.
@@ -3499,31 +3502,131 @@ func _export_map(path: String) -> void:
 		return
 	exporting = true
 	await _before_export("Экспорт карты в GLB: готовлю...")
-	await _finish_loading_async("Экспорт")
-	_export_map_now(path)
+	await _export_map_now(path)
 	exporting = false
 
 
+## Загружает одну модель в её узлы.
+func _load_model_only(model: int) -> void:
+	var list: Array = []
+	for j in mini(objects.size(), nodes.size()):
+		if objects[j].model == model:
+			list.append(nodes[j])
+	waiting = {model: list}
+	pending = [model]
+	_load_next_model()
+	waiting = {}
+	pending = []
+
+
+## Освобождает память модели: узлы снова становятся заглушками, текстуры забываются.
+func _release_model(model: int) -> void:
+	for j in mini(objects.size(), nodes.size()):
+		if objects[j].model != model:
+			continue
+		var holder: Node3D = nodes[j]
+		for child in holder.get_children():
+			holder.remove_child(child)
+			child.queue_free()
+		var box := MeshInstance3D.new()
+		box.mesh = placeholder_mesh
+		box.set_meta("placeholder", true)
+		holder.add_child(box)
+	assets.release(model)
+
+
+## Примерный вес меша в памяти: вершины и текстуры (каждая считается один раз в пределах части).
+static func _mesh_weight(mesh: Mesh, seen: Dictionary) -> float:
+	var w := 0.0
+	for s in mesh.get_surface_count():
+		w += mesh.surface_get_array_len(s) * 40.0
+		var m := mesh.surface_get_material(s)
+		if m is BaseMaterial3D and m.albedo_texture:
+			var id: int = m.albedo_texture.get_instance_id()
+			if not seen.has(id):
+				seen[id] = true
+				w += m.albedo_texture.get_width() * m.albedo_texture.get_height() * 5.0
+	return w
+
+
+var part_budget := 130000000.0
+
+
+## Карта пишется по моделям: одна за раз, и если вышло много - несколькими файлами (иначе телефону не хватает памяти).
 func _export_map_now(path: String) -> void:
-	var root := Node3D.new()
+	var groups := {}
+	for i in nodes.size():
+		var m: int = objects[i].model
+		if not groups.has(m):
+			groups[m] = []
+		groups[m].append(i)
+	var models: Array = groups.keys()
+	models.sort()
+	var made: Array = []
+	var failed := ""
 	var missing := 0
 	var with_collision := 0
-	for i in nodes.size():
-		var part := _clean_copy(nodes[i], nodes[i].global_transform)
-		if part.get_child_count() == 0:
-			missing += 1
-		root.add_child(part)
-		var solid := _collision_node(i, _title(objects[i]).replace(" ", "_"))
-		if solid:
-			part.add_child(solid)
-			with_collision += 1
-	_write_glb(root, path)
+	var root := Node3D.new()
+	var seen := {}
+	var weight := 0.0
+	var done := 0
+	for m in models:
+		var was_ready: bool = m < 0 or assets.is_ready(m)
+		if not was_ready:
+			_load_model_only(m)
+		for i in groups[m]:
+			var part := _clean_copy(nodes[i], nodes[i].global_transform)
+			if part.get_child_count() == 0:
+				missing += 1
+			else:
+				for mi in part.get_children():
+					if mi is MeshInstance3D and mi.mesh and not seen.has(mi.mesh.get_instance_id()):
+						weight += _mesh_weight(mi.mesh, seen)
+						seen[mi.mesh.get_instance_id()] = true
+			root.add_child(part)
+			var solid := _collision_node(i, _title(objects[i]).replace(" ", "_"))
+			if solid:
+				part.add_child(solid)
+				with_collision += 1
+		if not was_ready:
+			_release_model(m)
+		done += 1
+		if weight > part_budget and done < models.size():
+			failed += await _flush_map_part(root, path, made.size() + 1, true)
+			made.append(1)
+			root = Node3D.new()
+			seen = {}
+			weight = 0.0
+		_say("Экспорт: модели %d из %d (файлов готово: %d)" % [done, models.size(), made.size()])
+		await get_tree().process_frame
+	if root.get_child_count() > 0:
+		var split := not made.is_empty()
+		failed += await _flush_map_part(root, path, made.size() + 1, split)
+		made.append(1)
+	else:
+		root.free()
+	stream_dirty = true
 	var note := ""
+	if made.size() > 1:
+		note = "\nКарта большая, поэтому записано файлов: %d (имя_part1.glb ...). В Годоте они встают на свои места вместе." % made.size()
 	if collision_mode != 0:
-		note = "\nКоллизия: %d объектов из %d" % [with_collision, nodes.size()]
+		note += "\nКоллизия: %d объектов из %d" % [with_collision, nodes.size()]
 	if missing > 0:
 		note += "\nБез модели (не попали в GLB): %d" % missing
+	if failed != "":
+		note += "\nОшибки: " + failed
 	status.text += note
+
+
+func _flush_map_part(root: Node3D, path: String, number: int, split: bool) -> String:
+	var target := path
+	if split:
+		target = "%s_part%d.glb" % [path.get_basename(), number]
+	var error := _write_glb(root, target)
+	assets.release_textures()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	return "" if error == OK else "%s(%d) " % [target.get_file(), error]
 
 
 func _export_picked(path: String) -> void:
@@ -3610,7 +3713,6 @@ func _export_godot(folder: String) -> void:
 		return
 	exporting = true
 	await _before_export("Для Годота: готовлю...")
-	await _finish_loading_async("Для Годота")
 	var project := folder.get_file()
 	DirAccess.make_dir_recursive_absolute(folder + "/models")
 	DirAccess.make_dir_recursive_absolute(folder + "/chunks")
@@ -3634,8 +3736,20 @@ func _export_godot(folder: String) -> void:
 		used_names[label.to_lower()] = used_names.get(label.to_lower(), 1)
 		files[key] = label
 		order.append(i)
+	order.sort_custom(func(x, y): return objects[x].model < objects[y].model or (objects[x].model == objects[y].model and x < y))
+	var current := -2
+	var current_was_ready := true
 	for n in order.size():
 		var i: int = order[n]
+		var model: int = objects[i].model
+		if model != current:
+			if current >= 0 and not current_was_ready:
+				_release_model(current)
+				assets.release_textures()
+			current = model
+			current_was_ready = model < 0 or assets.is_ready(model)
+			if not current_was_ready:
+				_load_model_only(model)
 		var part := _clean_copy(nodes[i], Transform3D.IDENTITY)
 		if part.get_child_count() == 0:
 			files[_node_key(objects[i])] = ""
@@ -3657,6 +3771,10 @@ func _export_godot(folder: String) -> void:
 			made += 1
 		_say("Для Годота: модели %d из %d" % [n + 1, order.size()])
 		await get_tree().process_frame
+	if current >= 0 and not current_was_ready:
+		_release_model(current)
+		assets.release_textures()
+	stream_dirty = true
 	# Куски карты и список объектов.
 	var chunks := {}
 	var list: Array = []

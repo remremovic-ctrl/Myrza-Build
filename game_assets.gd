@@ -401,6 +401,15 @@ func is_ready(model: int) -> bool:
 	return _meshes.has(model) or not defs.has(model)
 
 
+## Забывает модель и прочитанные текстуры, чтобы освободить память.
+func release(model: int) -> void:
+	_meshes.erase(model)
+
+
+func release_textures() -> void:
+	_textures.clear()
+
+
 func get_mesh(model: int) -> ArrayMesh:
 	if _meshes.has(model):
 		return _meshes[model]
