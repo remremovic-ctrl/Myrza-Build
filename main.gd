@@ -1,6 +1,7 @@
 extends Node3D
 ## Редактор: 3D-вид, интерфейс в духе Blender, манипуляторы, файлы, GLB.
 
+const GlbStream := preload("res://glb_stream.gd")
 const MapIO = preload("res://map_io.gd")
 const GameAssets = preload("res://game_assets.gd")
 
@@ -167,7 +168,6 @@ func _ready() -> void:
 		move_speed = config.get_value("main", "move_speed", 1.0)
 		draw_distance = config.get_value("main", "draw_distance", 1500.0)
 		collision_mode = config.get_value("main", "collision", 1)
-		glb_single = config.get_value("main", "glb_single", true)
 		flat_all = config.get_value("main", "flat_all", false)
 		load_radius = config.get_value("main", "load_radius", 250.0)
 		assets.zips = config.get_value("main", "zips", [])
@@ -371,7 +371,6 @@ func _build_ui() -> void:
 		["Экспорт карты в GLB...", func(): _ask_file(true, ["*.glb"], _export_map)],
 		["Экспорт выделенного в GLB...", func(): _ask_file(true, ["*.glb"], _export_picked)],
 		["Коллизия в GLB: переключить", _cycle_collision],
-		["GLB карты: один файл / по частям", _toggle_glb_single],
 		["Экспорт модели в GLB...", func(): _ask_file(true, ["*.glb"], _export_model)],
 		[],
 		["Статистика карты", _statistics],
@@ -3464,15 +3463,6 @@ func _clean_copy(source: Node3D, place: Transform3D) -> Node3D:
 const COLLISION_NAMES := ["нет", "из COL игры", "из COL, иначе из самой модели"]
 
 
-var glb_single := true
-
-
-func _toggle_glb_single() -> void:
-	glb_single = not glb_single
-	_set_config("glb_single", glb_single)
-	_say("GLB карты: ОДИН файл (большая карта может не влезть в память телефона)" if glb_single else "GLB карты: по частям, если большая (надёжнее)")
-
-
 func _cycle_collision() -> void:
 	collision_mode = (collision_mode + 1) % 3
 	_set_config("collision", collision_mode)
@@ -3546,24 +3536,45 @@ func _release_model(model: int) -> void:
 	assets.release(model)
 
 
-## Примерный вес меша в памяти: вершины и текстуры (каждая считается один раз в пределах части).
-static func _mesh_weight(mesh: Mesh, seen: Dictionary) -> float:
-	var w := 0.0
-	for s in mesh.get_surface_count():
-		w += mesh.surface_get_array_len(s) * 40.0
-		var m := mesh.surface_get_material(s)
-		if m is BaseMaterial3D and m.albedo_texture:
-			var id: int = m.albedo_texture.get_instance_id()
-			if not seen.has(id):
-				seen[id] = true
-				w += m.albedo_texture.get_width() * m.albedo_texture.get_height() * 5.0
-	return w
+## Части мешей узла для записи: [{mesh, xf, mats}].
+func _parts_of(source: Node3D, place: Transform3D) -> Array:
+	var out: Array = []
+	var inverse := source.global_transform.affine_inverse()
+	for mi in _meshes_of(source):
+		if mi.has_meta("placeholder") or mi.mesh == null:
+			continue
+		var mats: Array = []
+		for k in mi.mesh.get_surface_count():
+			mats.append(mi.get_active_material(k))
+		out.append({"mesh": mi.mesh, "xf": place * inverse * mi.global_transform, "mats": mats})
+	return out
 
 
-var part_budget := 130000000.0
+## Добавляет объект в писатель GLB; возвращает число добавленных узлов.
+func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool, shared_col: Dictionary) -> int:
+	var count := 0
+	var label := _safe_name(_title(objects[index]))
+	for part in _parts_of(nodes[index], place):
+		var key: String = "%d|%s" % [part.mesh.get_instance_id(), w.signature_of(part.mats)]
+		var id := w.add_mesh(key, part.mesh, part.mats)
+		if id >= 0:
+			w.add_node(label, id, part.xf)
+			count += 1
+	if with_collision and collision_mode != 0:
+		var o: Dictionary = objects[index]
+		var ckey: String = "col|m%d" % o.model if o.model >= 0 else "col|i%d" % index
+		if not shared_col.has(ckey):
+			var solid := _collision_node(index, "col", true)
+			shared_col[ckey] = -1
+			if solid:
+				shared_col[ckey] = w.add_mesh(ckey, solid.mesh, [])
+				solid.free()
+		if shared_col[ckey] >= 0:
+			w.add_node("%s_%d-col" % [label, index], shared_col[ckey], place)
+	return count
 
 
-## Карта пишется по моделям: одна за раз, и если вышло много - несколькими файлами (иначе телефону не хватает памяти).
+## Карта пишется по моделям, по одной: память не растёт, даже если карта огромная.
 func _export_map_now(path: String) -> void:
 	var groups := {}
 	for i in nodes.size():
@@ -3573,71 +3584,37 @@ func _export_map_now(path: String) -> void:
 		groups[m].append(i)
 	var models: Array = groups.keys()
 	models.sort()
-	var made: Array = []
-	var failed := ""
+	var w := GlbStream.new()
+	if not w.begin():
+		_say("Не могу создать временный файл экспорта")
+		return
+	var shared_col := {}
 	var missing := 0
-	var with_collision := 0
-	var root := Node3D.new()
-	var seen := {}
-	var weight := 0.0
+	var made := 0
 	var done := 0
 	for m in models:
 		var was_ready: bool = m < 0 or assets.is_ready(m)
 		if not was_ready:
 			_load_model_only(m)
 		for i in groups[m]:
-			var part := _clean_copy(nodes[i], nodes[i].global_transform)
-			if part.get_child_count() == 0:
+			var added := _glb_add(w, i, nodes[i].global_transform, true, shared_col)
+			if added == 0:
 				missing += 1
-			else:
-				for mi in part.get_children():
-					if mi is MeshInstance3D and mi.mesh and not seen.has(mi.mesh.get_instance_id()):
-						weight += _mesh_weight(mi.mesh, seen)
-						seen[mi.mesh.get_instance_id()] = true
-			root.add_child(part)
-			var solid := _collision_node(i, _title(objects[i]).replace(" ", "_"))
-			if solid:
-				part.add_child(solid)
-				with_collision += 1
+			made += added
 		if not was_ready:
 			_release_model(m)
+			if done % 20 == 19:
+				assets.release_textures()
 		done += 1
-		if not glb_single and weight > part_budget and done < models.size():
-			failed += await _flush_map_part(root, path, made.size() + 1, true)
-			made.append(1)
-			root = Node3D.new()
-			seen = {}
-			weight = 0.0
-		_say("Экспорт: модели %d из %d (файлов готово: %d)" % [done, models.size(), made.size()])
+		_say("Экспорт: модели %d из %d" % [done, models.size()])
 		await get_tree().process_frame
-	if root.get_child_count() > 0:
-		var split := not made.is_empty()
-		failed += await _flush_map_part(root, path, made.size() + 1, split)
-		made.append(1)
-	else:
-		root.free()
+	var error := w.finish(path)
+	assets.release_textures()
 	stream_dirty = true
 	var note := ""
-	if made.size() > 1:
-		note = "\nКарта большая, поэтому записано файлов: %d (имя_part1.glb ...). В Годоте они встают на свои места вместе." % made.size()
-	if collision_mode != 0:
-		note += "\nКоллизия: %d объектов из %d" % [with_collision, nodes.size()]
 	if missing > 0:
-		note += "\nБез модели (не попали в GLB): %d" % missing
-	if failed != "":
-		note += "\nОшибки: " + failed
-	status.text += note
-
-
-func _flush_map_part(root: Node3D, path: String, number: int, split: bool) -> String:
-	var target := path
-	if split:
-		target = "%s_part%d.glb" % [path.get_basename(), number]
-	var error := _write_glb(root, target)
-	assets.release_textures()
-	await get_tree().process_frame
-	await get_tree().process_frame
-	return "" if error == OK else "%s(%d) " % [target.get_file(), error]
+		note = "\nБез модели (не попали в GLB): %d" % missing
+	_say(("Сохранено: %s\nУзлов: %d%s" % [path, made, note]) if error == OK else "Ошибка записи GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
 
 func _export_picked(path: String) -> void:
@@ -3646,10 +3623,15 @@ func _export_picked(path: String) -> void:
 		return
 	await _before_export("Экспорт выделенного в GLB: готовлю...")
 	_load_picked_models()
-	var root := Node3D.new()
+	var w := GlbStream.new()
+	if not w.begin():
+		_say("Не могу создать временный файл экспорта")
+		return
+	var shared_col := {}
 	for i in picked:
-		root.add_child(_clean_copy(nodes[i], nodes[i].global_transform))
-	_write_glb(root, path)
+		_glb_add(w, i, nodes[i].global_transform, false, shared_col)
+	var error := w.finish(path)
+	_say("Сохранено: " + path if error == OK else "Ошибка записи GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
 
 func _view_all() -> void:
@@ -3702,7 +3684,13 @@ func _export_model(path: String) -> void:
 	await _before_export("Экспорт модели в GLB: готовлю...")
 	_load_picked_models()
 	var size: float = objects[selected].get("scale", 1.0)
-	_write_glb(_clean_copy(nodes[selected], Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO)), path)
+	var w := GlbStream.new()
+	if not w.begin():
+		_say("Не могу создать временный файл экспорта")
+		return
+	_glb_add(w, selected, Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO), false, {})
+	var error := w.finish(path)
+	_say("Сохранено: " + path if error == OK else "Ошибка записи GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
 
 # ---------- экспорт для Годота ----------
@@ -3761,23 +3749,19 @@ func _export_godot(folder: String) -> void:
 			current_was_ready = model < 0 or assets.is_ready(model)
 			if not current_was_ready:
 				_load_model_only(model)
-		var part := _clean_copy(nodes[i], Transform3D.IDENTITY)
-		if part.get_child_count() == 0:
+		var w := GlbStream.new()
+		var good := w.begin()
+		var added := 0
+		if good:
+			added = _glb_add(w, i, Transform3D.IDENTITY, true, {})
+		if not good or added == 0:
 			files[_node_key(objects[i])] = ""
 			no_mesh += 1
-			part.free()
+			if good:
+				w.finish("user://glb_empty.tmp")
+				DirAccess.remove_absolute("user://glb_empty.tmp")
 			continue
-		part.name = files[_node_key(objects[i])]
-		var solid := _collision_node(i, "model", true)
-		if solid:
-			part.add_child(solid)
-		var doc := GLTFDocument.new()
-		var state := GLTFState.new()
-		add_child(part)
-		var error := doc.append_from_scene(part, state)
-		if error == OK:
-			error = doc.write_to_filesystem(state, "%s/models/%s.glb" % [folder, files[_node_key(objects[i])]])
-		part.queue_free()
+		var error := w.finish("%s/models/%s.glb" % [folder, files[_node_key(objects[i])]])
 		if error == OK:
 			made += 1
 		_say("Для Годота: модели %d из %d" % [n + 1, order.size()])
