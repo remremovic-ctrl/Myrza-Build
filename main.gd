@@ -959,6 +959,9 @@ func _load_glb(path: String) -> Node3D:
 	return doc.generate_scene(state) as Node3D
 
 
+var glb_cache := {}
+
+
 func _node_key(o: Dictionary) -> String:
 	return "%d|%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")), flat_all]
 
@@ -974,9 +977,12 @@ func _make_node(o: Dictionary) -> Node3D:
 				part.mesh = custom
 				holder.add_child(part)
 		else:
-			var scene := _load_glb(o.glb)
-			if scene:
-				holder.add_child(scene)
+			var cache_key: String = o.glb + "|" + str(FileAccess.get_modified_time(o.glb))
+			if not glb_cache.has(cache_key):
+				glb_cache[cache_key] = _load_glb(o.glb)
+			var cached: Node = glb_cache[cache_key]
+			if cached:
+				holder.add_child(cached.duplicate())
 		if holder.get_child_count() > 0:
 			_apply_look(holder, o)
 	else:
@@ -2114,7 +2120,8 @@ func _replace_apply(mode: int) -> void:
 			o.pos = old.pos
 			o.rot = old.rot
 			o.scale = old.get("scale", 1.0)
-	if meta.has("pos"):
+	if picked.is_empty() and meta.has("pos"):
+		# Ничего не выделено: ставим туда, откуда объект скачали.
 		o.pos = Vector3(meta.pos[0], meta.pos[1], meta.pos[2])
 		if meta.get("single", false):
 			o.rot = Vector3(meta.rot[0], meta.rot[1], meta.rot[2])
