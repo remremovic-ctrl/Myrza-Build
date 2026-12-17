@@ -134,7 +134,7 @@ func _run() -> void:
 		_fail("texture index")
 		return
 	# Экспорт GLB и повторное чтение.
-	main._export_map("user://test.glb")
+	await main._export_map("user://test.glb")
 	await process_frame
 	var back = main._load_glb("user://test.glb")
 	if back == null or main._meshes_of(back).is_empty():
@@ -359,7 +359,7 @@ func _run() -> void:
 		return
 	main.check_dialog.hide()
 	var export_dir := "user://godot_export_test"
-	main._export_godot(export_dir)
+	await main._export_godot(export_dir)
 	while main.exporting:
 		await process_frame
 	if not FileAccess.file_exists(export_dir + "/map.tscn") or not FileAccess.file_exists(export_dir + "/objects.json"):

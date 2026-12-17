@@ -579,8 +579,13 @@ func _build_dialogs() -> void:
 	dialog.access = FileDialog.ACCESS_FILESYSTEM
 	dialog.use_native_dialog = false
 	dialog.file_selected.connect(func(path):
-		if dialog.file_mode == FileDialog.FILE_MODE_SAVE_FILE and dialog_ext != "" and not path.to_lower().ends_with("." + dialog_ext):
-			path += "." + dialog_ext
+		if dialog.file_mode == FileDialog.FILE_MODE_SAVE_FILE:
+			var clean: String = str(path).get_file()
+			for bad in ["\\", ":", "*", "?", "\"", "<", ">", "|"]:
+				clean = clean.replace(bad, "_")
+			path = str(path).get_base_dir().path_join(clean.strip_edges())
+			if dialog_ext != "" and not path.to_lower().ends_with("." + dialog_ext):
+				path += "." + dialog_ext
 		dialog_action.call(path))
 	dialog.dir_selected.connect(func(path): dialog_action.call(path))
 	ui.add_child(dialog)
@@ -1088,10 +1093,34 @@ func _finish_loading() -> void:
 	stream_dirty = true
 
 
+## Как _finish_loading, но с прогрессом и без зависания окна: интерфейс успевает обновляться.
+func _finish_loading_async(label: String) -> void:
+	_queue_models(INF)
+	var total := maxi(pending.size(), 1)
+	var shown := Time.get_ticks_msec()
+	while not pending.is_empty():
+		_load_next_model()
+		if Time.get_ticks_msec() - shown > 250:
+			_say("%s: загружаю модели %d из %d..." % [label, total - pending.size(), total])
+			await get_tree().process_frame
+			shown = Time.get_ticks_msec()
+	stream_dirty = true
+
+
+## Даёт окну выбора файла закрыться и показывает сообщение, прежде чем начнётся тяжёлая работа.
+func _before_export(text: String) -> void:
+	_say(text)
+	await get_tree().process_frame
+	await get_tree().process_frame
+
+
 ## Загружает модели только выбранных объектов (не всей карты).
 func _load_picked_models() -> void:
 	var need := {}
-	for i in picked:
+	var wanted: Array = picked.duplicate()
+	if selected >= 0 and not wanted.has(selected):
+		wanted.append(selected)
+	for i in wanted:
 		var m: int = objects[i].model
 		if m >= 0 and not assets.is_ready(m):
 			need[m] = []
@@ -3388,9 +3417,12 @@ func _write_glb(root: Node3D, path: String) -> void:
 	add_child(root)
 	var error := doc.append_from_scene(root, state)
 	if error == OK:
-		error = doc.write_to_filesystem(state, path)
+		if not DirAccess.dir_exists_absolute(path.get_base_dir()):
+			error = ERR_FILE_BAD_PATH
+		else:
+			error = doc.write_to_filesystem(state, path)
 	root.queue_free()
-	_say("Сохранено: " + path if error == OK else "Ошибка GLB: " + error_string(error))
+	_say("Сохранено: " + path if error == OK else "Ошибка GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
 
 ## Копирует только меши (без подписей и заглушек) в новый узел.
@@ -3446,7 +3478,16 @@ func _collision_node(index: int, label: String, local := false) -> MeshInstance3
 
 
 func _export_map(path: String) -> void:
-	_finish_loading()
+	if exporting:
+		return
+	exporting = true
+	await _before_export("Экспорт карты в GLB: готовлю...")
+	await _finish_loading_async("Экспорт")
+	_export_map_now(path)
+	exporting = false
+
+
+func _export_map_now(path: String) -> void:
 	var root := Node3D.new()
 	var missing := 0
 	var with_collision := 0
@@ -3472,6 +3513,7 @@ func _export_picked(path: String) -> void:
 	if picked.is_empty():
 		_say("Сначала выделите объекты")
 		return
+	await _before_export("Экспорт выделенного в GLB: готовлю...")
 	_load_picked_models()
 	var root := Node3D.new()
 	for i in picked:
@@ -3526,6 +3568,7 @@ func _export_model(path: String) -> void:
 	if selected < 0:
 		_say("Сначала выберите объект")
 		return
+	await _before_export("Экспорт модели в GLB: готовлю...")
 	_load_picked_models()
 	var size: float = objects[selected].get("scale", 1.0)
 	_write_glb(_clean_copy(nodes[selected], Transform3D(Basis.from_scale(Vector3.ONE * size), Vector3.ZERO)), path)
@@ -3549,7 +3592,8 @@ func _export_godot(folder: String) -> void:
 	if exporting or objects.is_empty():
 		return
 	exporting = true
-	_finish_loading()
+	await _before_export("Для Годота: готовлю...")
+	await _finish_loading_async("Для Годота")
 	var project := folder.get_file()
 	DirAccess.make_dir_recursive_absolute(folder + "/models")
 	DirAccess.make_dir_recursive_absolute(folder + "/chunks")
@@ -3564,11 +3608,13 @@ func _export_godot(folder: String) -> void:
 		if files.has(key):
 			continue
 		var label := _safe_name(assets.defs[o.model][0] if (o.model >= 0 and assets.defs.has(o.model)) else (o.glb.get_file().get_basename() if o.model < 0 else "model_%d" % o.model))
-		if used_names.has(label):
-			used_names[label] += 1
-			label += "_v%d" % used_names[label]
+		# Android не различает большие и маленькие буквы в именах файлов: Road и road это один файл.
+		if used_names.has(label.to_lower()):
+			used_names[label.to_lower()] += 1
+			label += "_v%d" % used_names[label.to_lower()]
 		else:
-			used_names[label] = 1
+			used_names[label.to_lower()] = 1
+		used_names[label.to_lower()] = used_names.get(label.to_lower(), 1)
 		files[key] = label
 		order.append(i)
 	for n in order.size():
