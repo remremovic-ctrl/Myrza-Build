@@ -3575,6 +3575,23 @@ func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool
 
 
 ## Карта пишется по моделям, по одной: память не растёт, даже если карта огромная.
+## Короткий журнал шагов: если приложение вылетит, по нему видно, на чём.
+func _log_step(text: String) -> void:
+	for p in ["user://export_log.txt", BACKUP_DIR.get_base_dir().path_join("export_log.txt")]:
+		var f := FileAccess.open(p, FileAccess.WRITE)
+		if f:
+			f.store_string(Time.get_datetime_string_from_system() + "\n" + text + "\n")
+
+
+const FILE_LIMIT := 1500000000
+
+
+func _part_path(path: String, number: int, split: bool) -> String:
+	return "%s_part%d.glb" % [path.get_basename(), number] if split else path
+
+
+## Карта пишется по моделям, по одной: память не растёт, даже если карта огромная.
+## Если файл выходит больше ~1.5 ГБ, он делится на части (GLB не бывает больше 4 ГБ).
 func _export_map_now(path: String) -> void:
 	var groups := {}
 	for i in nodes.size():
@@ -3592,8 +3609,11 @@ func _export_map_now(path: String) -> void:
 	var missing := 0
 	var made := 0
 	var done := 0
+	var parts: Array = []
+	var failed := ""
 	for m in models:
 		var was_ready: bool = m < 0 or assets.is_ready(m)
+		_log_step("Модель %d (%d из %d), готово ранее: %s, файл: %d МБ, кэш текстур: %d МБ" % [m, done + 1, models.size(), was_ready, w.size_bytes() / 1048576, assets.texture_cache_bytes() / 1048576])
 		if not was_ready:
 			_load_model_only(m)
 		for i in groups[m]:
@@ -3603,17 +3623,34 @@ func _export_map_now(path: String) -> void:
 			made += added
 		if not was_ready:
 			_release_model(m)
-			if done % 20 == 19:
-				assets.release_textures()
+		if assets.texture_cache_bytes() > 120000000:
+			assets.release_textures()
 		done += 1
-		_say("Экспорт: модели %d из %d" % [done, models.size()])
+		if w.size_bytes() > FILE_LIMIT and done < models.size():
+			var err := w.finish(_part_path(path, parts.size() + 1, true))
+			if err != OK:
+				failed += "%s(%d) " % [_part_path(path, parts.size() + 1, true).get_file(), err]
+			parts.append(1)
+			w = GlbStream.new()
+			if not w.begin():
+				_say("Не могу создать временный файл экспорта")
+				return
+			shared_col = {}
+		_say("Экспорт: модели %d из %d, записано %d МБ" % [done, models.size(), w.size_bytes() / 1048576])
 		await get_tree().process_frame
-	var error := w.finish(path)
+	_log_step("Запись файла")
+	var error := w.finish(_part_path(path, parts.size() + 1, not parts.is_empty()))
+	parts.append(1)
 	assets.release_textures()
 	stream_dirty = true
+	_log_step("Готово")
 	var note := ""
+	if parts.size() > 1:
+		note += "\nФайл вышел очень большой, поэтому записано частей: %d (имя_part1.glb ...). В Годоте они встают на свои места вместе." % parts.size()
 	if missing > 0:
-		note = "\nБез модели (не попали в GLB): %d" % missing
+		note += "\nБез модели (не попали в GLB): %d" % missing
+	if failed != "":
+		note += "\nОшибки: " + failed
 	_say(("Сохранено: %s\nУзлов: %d%s" % [path, made, note]) if error == OK else "Ошибка записи GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
 
@@ -3744,11 +3781,13 @@ func _export_godot(folder: String) -> void:
 		if model != current:
 			if current >= 0 and not current_was_ready:
 				_release_model(current)
-				assets.release_textures()
+				if assets.texture_cache_bytes() > 120000000:
+					assets.release_textures()
 			current = model
 			current_was_ready = model < 0 or assets.is_ready(model)
 			if not current_was_ready:
 				_load_model_only(model)
+		_log_step("Для Годота: объект %d, модель %d (%d из %d)" % [i, model, n + 1, order.size()])
 		var w := GlbStream.new()
 		var good := w.begin()
 		var added := 0

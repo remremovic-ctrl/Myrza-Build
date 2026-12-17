@@ -23,6 +23,10 @@ func begin() -> bool:
 	return _bin != null
 
 
+func size_bytes() -> int:
+	return _bin_len
+
+
 func node_count() -> int:
 	return _nodes.size()
 
@@ -64,7 +68,7 @@ static func _signature(m: Material) -> String:
 	if m is BaseMaterial3D:
 		var tex := ""
 		if m.albedo_texture:
-			tex = str(m.albedo_texture.get_instance_id())
+			tex = _tex_key(m)
 		return "%s|%s|%d|%d|%d|%s" % [tex, m.albedo_color.to_html(true), m.transparency, m.cull_mode, 1 if m.vertex_color_use_as_albedo else 0, m.resource_name]
 	return "none"
 
@@ -76,8 +80,15 @@ func signature_of(materials: Array) -> String:
 	return out
 
 
-func _texture(tex: Texture2D) -> int:
-	var id := tex.get_instance_id()
+## Одна и та же текстура, прочитанная заново, узнаётся по коду «имя|txd», а не по объекту.
+static func _tex_key(m: BaseMaterial3D) -> String:
+	if m.has_meta("code") and not str(m.get_meta("code")).ends_with("|?"):
+		return "c:" + str(m.get_meta("code"))
+	return str(m.albedo_texture.get_instance_id())
+
+
+func _texture(tex: Texture2D, key: String) -> int:
+	var id := key
 	if _tex_ids.has(id):
 		return _tex_ids[id]
 	var image := tex.get_image()
@@ -110,7 +121,7 @@ func _material(m: Material) -> int:
 		var c: Color = m.albedo_color.srgb_to_linear()
 		pbr["baseColorFactor"] = [c.r, c.g, c.b, m.albedo_color.a]
 		if m.albedo_texture:
-			var t := _texture(m.albedo_texture)
+			var t := _texture(m.albedo_texture, _tex_key(m))
 			if t >= 0:
 				pbr["baseColorTexture"] = {"index": t}
 		if m.cull_mode == BaseMaterial3D.CULL_DISABLED:

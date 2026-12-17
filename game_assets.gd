@@ -408,6 +408,19 @@ func release(model: int) -> void:
 
 func release_textures() -> void:
 	_textures.clear()
+	_last_name = ""
+	_last_data = PackedByteArray()
+
+
+## Примерный объём прочитанных текстур в памяти (байт).
+func texture_cache_bytes() -> int:
+	var total := 0
+	for txd in _textures:
+		for name in _textures[txd].ready:
+			var t = _textures[txd].ready[name]
+			if t.size() > 0 and t[0] is Texture2D:
+				total += t[0].get_width() * t[0].get_height() * 5
+	return total + _last_data.size()
 
 
 func get_mesh(model: int) -> ArrayMesh:
