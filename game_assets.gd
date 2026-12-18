@@ -53,7 +53,7 @@ func merge_imports() -> void:
 
 func _scan_packs(path: String, depth: int) -> void:
 	var dir := DirAccess.open(path)
-	if dir == null or depth > 6:
+	if dir == null or depth > 14:
 		return
 	for sub in dir.get_directories():
 		_scan_packs(path.path_join(sub), depth + 1)
@@ -898,7 +898,13 @@ func _read_texture(b: PackedByteArray, p: int, out: Dictionary) -> void:
 # ---------- ZIP без распаковки ----------
 
 ## Оглавление архива. Запись: [архив, заголовок, сжатый размер, метод, размер, crc, имя].
+static var zip_encrypted := 0   # сколько файлов в последнем прочитанном архиве зашифровано (их не прочитать)
+static var zip_total := 0
+
+
 static func zip_entries(path: String) -> Array:
+	zip_encrypted = 0
+	zip_total = 0
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
 		return []
@@ -914,24 +920,59 @@ static func zip_entries(path: String) -> Array:
 	var count := tail.decode_u16(at + 10)
 	var size := tail.decode_u32(at + 12)
 	var start := tail.decode_u32(at + 16)
+	# ZIP64 (архивы больше 4 ГБ или больше 65535 файлов): настоящие числа лежат в отдельной записи.
+	var locator := at - 20
+	if locator >= 0 and tail.decode_u32(locator) == 0x07064b50:
+		f.seek(tail.decode_u64(locator + 8))
+		var record := f.get_buffer(56)
+		if record.size() == 56 and record.decode_u32(0) == 0x06064b50:
+			count = record.decode_u64(32)
+			size = record.decode_u64(40)
+			start = record.decode_u64(48)
 	if start >= length:
 		return []
 	f.seek(start)
 	var dir := f.get_buffer(size)
 	var out: Array = []
 	var p := 0
-	for i in count:
-		if p + 46 > dir.size() or dir.decode_u32(p) != 0x02014b50:
+	# Идём по оглавлению до конца, а не по счётчику: он бывает неверным.
+	while p + 46 <= dir.size():
+		if dir.decode_u32(p) != 0x02014b50:
 			break
 		var flags := dir.decode_u16(p + 8)
 		var name_length := dir.decode_u16(p + 28)
+		var packed_size := dir.decode_u32(p + 20)
+		var plain_size := dir.decode_u32(p + 24)
+		var header_at := dir.decode_u32(p + 42)
+		if packed_size == 0xFFFFFFFF or plain_size == 0xFFFFFFFF or header_at == 0xFFFFFFFF:
+			var q := p + 46 + name_length
+			var extra_end := q + dir.decode_u16(p + 30)
+			while q + 4 <= extra_end:
+				var tag := dir.decode_u16(q)
+				var ln := dir.decode_u16(q + 2)
+				if tag == 1:
+					var r := q + 4
+					if plain_size == 0xFFFFFFFF:
+						plain_size = dir.decode_u64(r)
+						r += 8
+					if packed_size == 0xFFFFFFFF:
+						packed_size = dir.decode_u64(r)
+						r += 8
+					if header_at == 0xFFFFFFFF:
+						header_at = dir.decode_u64(r)
+					break
+				q += 4 + ln
 		var raw := dir.slice(p + 46, p + 46 + name_length)
 		for k in raw.size():
 			if raw[k] > 127:
 				raw[k] = 95
 		var entry_name := raw.get_string_from_ascii()
-		if not (flags & 1) and not entry_name.ends_with("/"):
-			out.append([path, dir.decode_u32(p + 42), dir.decode_u32(p + 20), dir.decode_u16(p + 10), dir.decode_u32(p + 24), dir.decode_u32(p + 16), entry_name])
+		if not entry_name.ends_with("/"):
+			zip_total += 1
+		if flags & 1:
+			zip_encrypted += 1
+		elif not entry_name.ends_with("/"):
+			out.append([path, header_at, packed_size, dir.decode_u16(p + 10), plain_size, dir.decode_u32(p + 16), entry_name])
 		p += 46 + name_length + dir.decode_u16(p + 30) + dir.decode_u16(p + 32)
 	return out
 

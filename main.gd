@@ -2648,6 +2648,10 @@ func _import_zip(path: String) -> void:
 	importing = false
 
 
+const UNPACK_KEEP := ["dff", "txd", "col", "ide", "ipl", "img", "pwn", "map", "inc", "txt", "dat", "cfg", "ini", "glb", "zip", "json"]
+const UNPACK_TEXT := ["txt", "dat", "cfg", "ini", "json"]
+
+
 func _unpack(path: String) -> void:
 	_say("Читаю оглавление " + path.get_file() + "...")
 	await get_tree().process_frame
@@ -2666,6 +2670,9 @@ func _unpack(path: String) -> void:
 	var has_game := false
 	var kinds := {}
 	var samples := PackedStringArray()
+	var skipped := 0
+	var skipped_bytes := 0
+	var encrypted := GameAssets.zip_encrypted
 	var started := Time.get_ticks_msec()
 	var shown := started
 	var number := -1
@@ -2685,6 +2692,11 @@ func _unpack(path: String) -> void:
 		kinds[extension] = kinds.get(extension, 0) + 1
 		if samples.size() < 8:
 			samples.append(inner.get_file())
+		# Из мода берём только нужное для карты; звук, программы, интерфейс и прочее выбрасываем.
+		if not UNPACK_KEEP.has(extension) or (UNPACK_TEXT.has(extension) and e[4] > 30 * 1048576):
+			skipped += 1
+			skipped_bytes += e[4]
+			continue
 		if extension == "dff" or extension == "glb":
 			models.append(out)
 		if not (cached and FileAccess.file_exists(out)):
@@ -2778,12 +2790,15 @@ func _unpack(path: String) -> void:
 		for kind in kinds:
 			parts.append("%s: %d" % [kind if kind != "" else "без расширения", kinds[kind]])
 		touches.clear()
-		report_dialog.dialog_text = "В архиве %s нет ни моделей, ни карты.\n\nФайлы по типам: %s\n\nНапример: %s" % [path.get_file(), ", ".join(parts), ", ".join(samples)]
+		var why := ""
+		if encrypted > 0:
+			why = "\n\nЗашифрованных файлов (пароль на архиве, прочитать нельзя): %d" % encrypted
+		report_dialog.dialog_text = "В архиве %s нет ни моделей, ни карты.\n\nФайлы по типам: %s\n\nНапример: %s%s\n\nВсего файлов в архиве: %d. Пришлите этот текст - я подстрою чтение." % [path.get_file(), ", ".join(parts), ", ".join(samples), why, GameAssets.zip_total]
 		report_dialog.popup_centered(Vector2i(760, 480))
 		_say("В архиве нет моделей и карты")
 		return
 	if has_game or models.size() > 50 or models.is_empty():
-		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть»." % found)
+		_say("Подключено моделей: %d. Карты в архиве нет: откройте её через «Файл → Открыть».%s" % [found, ("\nЛишнее не распаковано: %d файлов, %d МБ" % [skipped, skipped_bytes / 1048576]) if skipped > 0 else ""])
 		return
 	# Маленький набор моделей без карты: ставим их в сцену.
 	var list: Array = []
