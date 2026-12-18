@@ -2693,7 +2693,11 @@ func _unpack(path: String) -> void:
 		if samples.size() < 8:
 			samples.append(inner.get_file())
 		# Из мода берём только нужное для карты; звук, программы, интерфейс и прочее выбрасываем.
-		if not UNPACK_KEEP.has(extension) or (UNPACK_TEXT.has(extension) and e[4] > 30 * 1048576):
+		# Текстуры мобильного клиента: нужен только DXT (остальные форматы - те же текстуры ещё раз).
+		var lower := inner.to_lower()
+		var texdb_part := lower.ends_with(".dxt.dat") or lower.ends_with(".dxt.toc")
+		var texdb_junk := lower.ends_with(".tmb") or lower.ends_with(".unc.dat") or lower.ends_with(".unc.toc") or lower.ends_with(".pvr.dat") or lower.ends_with(".pvr.toc") or lower.ends_with(".etc.dat") or lower.ends_with(".etc.toc")
+		if not texdb_part and (texdb_junk or not UNPACK_KEEP.has(extension) or (UNPACK_TEXT.has(extension) and e[4] > 30 * 1048576)):
 			skipped += 1
 			skipped_bytes += e[4]
 			continue

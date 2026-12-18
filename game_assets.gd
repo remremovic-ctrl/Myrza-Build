@@ -31,6 +31,10 @@ func scan(folder: String) -> String:
 	txd_parent.clear()
 	_meshes.clear()
 	_textures.clear()
+	_texdb.clear()
+	_texdb_alias.clear()
+	_texdb_files.clear()
+	_texdb_cache.clear()
 	_scan_dir(folder, 0)
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
@@ -45,6 +49,7 @@ func merge_imports() -> void:
 	_last_name = ""
 	_meshes.clear()
 	_textures.clear()
+	_texdb_cache.clear()
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
 	_numbered_models()
@@ -66,7 +71,12 @@ func _scan_packs(path: String, depth: int) -> void:
 				_read_ide(full)
 			"dff", "txd", "col":
 				files[file.to_lower()] = [full, 0, -1]
+			"toc":
+				if file.to_lower().ends_with(".dxt.toc"):
+					_add_texdb(full)
 			"txt", "dat", "cfg", "ini":
+				if file.to_lower().ends_with(".dxt.dat"):
+					continue   # текстуры мобильного клиента: огромный двоичный файл, не текст
 				for row in text_rows(full, 5):
 					defs[row[0].to_int()] = [row[1].to_lower(), row[2].to_lower()]
 				_read_simple_models(full)
@@ -314,6 +324,9 @@ func _scan_dir(path: String, depth: int) -> void:
 				_read_ide(full)
 			"dff", "txd":
 				files[file.to_lower()] = [full, 0, -1]
+			"toc":
+				if file.to_lower().ends_with(".dxt.toc"):
+					_add_texdb(full)
 
 
 func _read_img(path: String, base := 0) -> void:
@@ -408,6 +421,7 @@ func release(model: int) -> void:
 
 func release_textures() -> void:
 	_textures.clear()
+	_texdb_cache.clear()
 	_last_name = ""
 	_last_data = PackedByteArray()
 
@@ -415,6 +429,10 @@ func release_textures() -> void:
 ## Примерный объём прочитанных текстур в памяти (байт).
 func texture_cache_bytes() -> int:
 	var total := 0
+	for key in _texdb_cache:
+		var t: Array = _texdb_cache[key]
+		if not t.is_empty() and t[0] is Texture2D:
+			total += t[0].get_width() * t[0].get_height() * 5
 	for txd in _textures:
 		for name in _textures[txd].ready:
 			var t = _textures[txd].ready[name]
@@ -674,6 +692,10 @@ func _read_materials(b: PackedByteArray, ml: Array, txd: String) -> Array:
 ## Возвращает [ImageTexture, есть_прозрачность] или пустой массив.
 ## Распаковываются только те текстуры, которые нужны моделям.
 func _find_texture(txd: String, tex_name: String) -> Array:
+	if not _texdb.is_empty():
+		var mobile := _texdb_find(tex_name)
+		if not mobile.is_empty():
+			return mobile
 	var current := txd
 	for i in 4:
 		var dict := _load_txd(current)
@@ -893,6 +915,162 @@ func _read_texture(b: PackedByteArray, p: int, out: Dictionary) -> void:
 		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)))
 	img.generate_mipmaps()
 	out[tex_name] = [ImageTexture.create_from_image(img), alpha]
+
+
+# ---------- текстуры мобильного клиента (папка texdb) ----------
+# Рядом лежат name.txt (список текстур), name.dxt.toc (смещения) и name.dxt.dat (сами текстуры).
+# У каждой текстуры 12 байт заголовка: id(2), тип GL(2), ширина(2), высота|0x8000(2), размер(4),
+# затем 4 байта режима (0 - блоки как есть, 1 - повторы сжаты: байт 1 и число N = ещё N-1 копий прошлого блока).
+
+var _texdb := {}          # имя текстуры -> [файл .dat, начало, конец, база]
+var _texdb_alias := {}    # имя -> имя настоящей текстуры (affiliate)
+var _texdb_files := {}    # уже подключённые .toc
+var _texdb_cache := {}
+
+
+func texdb_count() -> int:
+	return _texdb.size()
+
+
+func _add_texdb(toc_path: String) -> void:
+	if _texdb_files.has(toc_path):
+		return
+	var base := toc_path.substr(0, toc_path.length() - 8)
+	var dat_path := base + ".dxt.dat"
+	var txt_path := base + ".txt"
+	if not FileAccess.file_exists(dat_path) or not FileAccess.file_exists(txt_path):
+		return
+	var toc := FileAccess.get_file_as_bytes(toc_path)
+	var dat := FileAccess.open(dat_path, FileAccess.READ)
+	if toc.size() < 8 or dat == null:
+		return
+	_texdb_files[toc_path] = true
+	var length := dat.get_length()
+	var count := (toc.size() - 4) / 4
+	var db := base.get_file()
+	var index := 0
+	for line in FileAccess.get_file_as_string(txt_path).split("\n"):
+		var text := line.strip_edges()
+		if not text.begins_with("\""):
+			continue
+		var close := text.find("\"", 1)
+		if close < 0:
+			continue
+		var tex_name := text.substr(1, close - 1).to_lower()
+		if index >= count:
+			break
+		var start := toc.decode_u32(4 + index * 4)
+		var finish := toc.decode_u32(8 + index * 4) if index + 1 < count else length
+		index += 1
+		var at := text.find("affiliate=")
+		if at >= 0:
+			var rest := text.substr(at + 10)
+			var stop := rest.find("\"")
+			var target := (rest.substr(0, stop) if stop >= 0 else rest).strip_edges().to_lower()
+			if target != "" and target != tex_name:
+				_texdb_alias[tex_name] = target
+			continue
+		if finish - start > 16 and not _texdb.has(tex_name):
+			_texdb[tex_name] = [dat_path, start, finish, db]
+
+
+## Число блоков во всей цепочке уменьшенных копий.
+static func _mip_blocks(w: int, h: int) -> int:
+	var total := 0
+	while true:
+		total += maxi(1, (w + 3) / 4) * maxi(1, (h + 3) / 4)
+		if w == 1 and h == 1:
+			break
+		w = maxi(1, w / 2)
+		h = maxi(1, h / 2)
+	return total
+
+
+func _texdb_find(tex_name: String) -> Array:
+	var key := tex_name.to_lower()
+	if _texdb_cache.has(key):
+		return _texdb_cache[key]
+	var target := key
+	var hops := 0
+	while _texdb_alias.has(target) and hops < 4:
+		target = _texdb_alias[target]
+		hops += 1
+	var out: Array = []
+	if _texdb.has(target):
+		out = _texdb_decode(_texdb[target])
+	_texdb_cache[key] = out
+	return out
+
+
+func _texdb_decode(e: Array) -> Array:
+	var f := FileAccess.open(e[0], FileAccess.READ)
+	if f == null:
+		return []
+	f.seek(e[1])
+	var head := f.get_buffer(16)
+	if head.size() < 16:
+		return []
+	var gl := head.decode_u16(2)
+	var w := head.decode_u16(4)
+	var h := head.decode_u16(6) & 0x7FFF
+	var mode := head.decode_u32(12)
+	var format := -1
+	var block := 16
+	if gl == 0x83F0 or gl == 0x83F1:
+		format = Image.FORMAT_DXT1
+		block = 8
+	elif gl == 0x83F2:
+		format = Image.FORMAT_DXT3
+	elif gl == 0x83F3:
+		format = Image.FORMAT_DXT5
+	if format < 0 or w < 1 or h < 1 or mode > 1:
+		return []
+	var need := maxi(1, (w + 3) / 4) * maxi(1, (h + 3) / 4) * block
+	var body := f.get_buffer(maxi(0, int(e[2]) - int(e[1]) - 16))
+	var data := PackedByteArray()
+	if mode == 0:
+		if body.size() < need:
+			return []
+		data = body.slice(0, need)
+	else:
+		var prev := PackedByteArray()
+		prev.resize(block)
+		var p := 0
+		var n := body.size()
+		var total := 0
+		while p < n:
+			if body[p] == 1:
+				if p + 1 >= n:
+					return []
+				var again := body[p + 1] - 1
+				p += 2
+				total += again
+				if data.size() < need:
+					for k in again:
+						data.append_array(prev)
+			else:
+				if p + block > n:
+					return []
+				prev = body.slice(p, p + block)
+				if data.size() < need:
+					data.append_array(prev)
+				p += block
+				total += 1
+		# Проверка: блоков должно быть примерно как в полной цепочке уменьшенных копий, иначе формат не тот.
+		var expected := _mip_blocks(w, h)
+		if data.size() < need or total > expected or total < expected - 3:
+			return []
+		data = data.slice(0, need)
+	var img := Image.create_from_data(w, h, false, format, data)
+	if img == null or img.decompress() != OK:
+		return []
+	var alpha := img.detect_alpha() != Image.ALPHA_NONE
+	var largest := maxi(w, h)
+	if largest > max_texture:
+		var k := float(max_texture) / largest
+		img.resize(maxi(1, int(w * k)), maxi(1, int(h * k)))
+	img.generate_mipmaps()
+	return [ImageTexture.create_from_image(img), alpha, e[3]]
 
 
 # ---------- ZIP без распаковки ----------
