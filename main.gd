@@ -357,6 +357,7 @@ func _build_ui() -> void:
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
 		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
 		["Добавить кэш / файлы игры (ZIP)...", _add_cache],
+		["Добавить ГТА СА (основа, только помощь)...", _add_base],
 		["Сохранить", _save],
 		["Сохранить проект в ZIP (с моделями игры)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(true))],
 		["Сохранить проект в ZIP (лёгкий, без моделей)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(false))],
@@ -686,11 +687,14 @@ func _build_popups() -> void:
 	report_dialog.title = "Проверка моделей"
 	report_dialog.dialog_autowrap = true
 	report_dialog.add_button("Добавить кэш / файлы игры", false, "cache")
+	report_dialog.add_button("ГТА СА (основа)", false, "base")
 	report_dialog.add_button("Зоны карты", false, "zones")
 	report_dialog.custom_action.connect(func(action: StringName):
 		report_dialog.hide()
 		if action == &"cache":
 			_add_cache()
+		elif action == &"base":
+			_add_base()
 		elif action == &"zones":
 			_open_zones.call_deferred())
 	ui.add_child(report_dialog)
@@ -982,10 +986,11 @@ func _load_glb(path: String) -> Node3D:
 
 
 var glb_cache := {}
+var mat_textures := {}
 
 
 func _node_key(o: Dictionary) -> String:
-	return "%d|%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")), flat_all]
+	return "%d|%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")) + str(o.get("mats", "")), flat_all]
 
 
 func _make_node(o: Dictionary) -> Node3D:
@@ -1647,7 +1652,7 @@ func _model_report() -> Dictionary:
 		for id in no_description.slice(0, 8):
 			top.append("%d (×%d)" % [id, used[id]])
 		text += "\n1) НЕТ ОПИСАНИЯ (.ide) для %d моделей: %s\n" % [no_description.size(), ", ".join(top)]
-		text += "   Это обычные модели GTA SA. Их названия записаны в файлах .ide папки data/maps (в клиенте это папка data рядом с texdb: …/files/data) или в обычной GTA SA. Добавьте их кнопкой «Добавить кэш / файлы игры».\n"
+		text += "   Это обычные модели GTA SA. Их названия записаны в файлах .ide папки data/maps (в клиенте это папка data рядом с texdb: …/files/data) или в обычной GTA SA. Добавьте основу GTA SA кнопкой «ГТА СА (основа)»: она только заполнит пробелы, карту не заменит.\n"
 	if not no_file.is_empty():
 		text += "\n2) НЕТ ФАЙЛА МОДЕЛИ для %d: %s\n" % [no_file.size(), ", ".join(PackedStringArray(no_file.slice(0, 8)))]
 		text += "   Модель описана, но самого .dff нет. Ищите в .img (gta3.img, samp.img, gta_int.img в папке texdb) или в кэше сервера (папки cache, download, files рядом с texdb).\n"
@@ -1849,7 +1854,8 @@ func _is_glb() -> bool:
 func _apply_look(holder: Node3D, o: Dictionary) -> void:
 	var retex: Dictionary = o.get("retex", {})
 	var flat: bool = o.get("flat", false) or flat_all
-	if not (o.has("color") or o.has("texture") or o.has("gtex") or flat or not retex.is_empty()):
+	var mats: Dictionary = o.get("mats", {})
+	if not (o.has("color") or o.has("texture") or o.has("gtex") or flat or not retex.is_empty() or not mats.is_empty()):
 		return
 	var texture: ImageTexture = null
 	if o.has("texture"):
@@ -1876,10 +1882,28 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 					m.albedo_texture = part
 					m.vertex_color_use_as_albedo = false
 					m.albedo_color = Color.WHITE
+			if mats.has(i) or mats.has(str(i)):
+				var slot := _mat_texture(String(mats.get(i, mats.get(str(i), ""))))
+				if slot:
+					m.albedo_texture = slot
+					m.vertex_color_use_as_albedo = false
+					m.albedo_color = Color.WHITE
 			if flat:
 				m.vertex_color_use_as_albedo = false
 			mesh.surface_set_material(i, m)
 		mi.mesh = mesh
+
+
+## Замена текстуры из SetDynamicObjectMaterial: код «имя|txd», с запасным поиском по имени.
+func _mat_texture(code: String) -> Texture2D:
+	if mat_textures.has(code):
+		return mat_textures[code]
+	var found: Array = assets.find_by_code(code)
+	if found.is_empty():
+		found = assets.find_by_code(code.get_slice("|", 0))
+	var tex: Texture2D = found[0] if not found.is_empty() else null
+	mat_textures[code] = tex
+	return tex
 
 
 ## Текстура по описанию: {"g": имя из игры} или {"f": путь к картинке}.
@@ -2802,11 +2826,26 @@ func _import_zip(path: String) -> void:
 	importing = false
 
 
+## Основа GTA SA: файлы нужны только как справочник. Карта из них не открывается,
+## ничего в сцену не ставится, а файлы самой карты главнее основы.
+func _add_base() -> void:
+	report_dialog.hide()
+	_ask_file(false, ["*.zip"], _import_base)
+
+
+func _import_base(path: String) -> void:
+	if importing:
+		return
+	importing = true
+	await _unpack(path, true)
+	importing = false
+
+
 const UNPACK_KEEP := ["dff", "txd", "col", "ide", "ipl", "img", "pwn", "map", "inc", "txt", "dat", "cfg", "ini", "glb", "zip", "json"]
 const UNPACK_TEXT := ["txt", "dat", "cfg", "ini", "json"]
 
 
-func _unpack(path: String) -> void:
+func _unpack(path: String, base := false) -> void:
 	_say("Читаю оглавление " + path.get_file() + "...")
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -2814,7 +2853,7 @@ func _unpack(path: String) -> void:
 	if entries.is_empty():
 		_say("Не удалось открыть ZIP: он повреждён, зашифрован или нет доступа")
 		return
-	var folder := "user://imports/" + path.get_file().get_basename().validate_filename()
+	var folder := ("user://base/" if base else "user://imports/") + path.get_file().get_basename().validate_filename()
 	var source := FileAccess.open(path, FileAccess.READ)
 	var stamp := "%d %d" % [source.get_length() if source else 0, FileAccess.get_modified_time(path)]
 	var cached := FileAccess.get_file_as_string(folder + "/.done") == stamp
@@ -2855,6 +2894,9 @@ func _unpack(path: String) -> void:
 			skipped += 1
 			skipped_bytes += e[4]
 			continue
+		if base and extension in ["pwn", "map", "inc", "ipl", "glb"]:
+			skipped += 1
+			continue
 		if extension == "dff" or extension == "glb":
 			models.append(out)
 		if not (cached and FileAccess.file_exists(out)):
@@ -2868,7 +2910,7 @@ func _unpack(path: String) -> void:
 				entries.append(nested)
 		if extension in ["pwn", "map", "inc"]:
 			maps.append(out)
-		elif extension in ["txt", "ipl"]:
+		elif not base and extension in ["txt", "ipl"]:
 			placed.append_array(_placements(out))
 		elif extension in ["img", "ide"]:
 			has_game = true
@@ -2876,7 +2918,7 @@ func _unpack(path: String) -> void:
 	if done:
 		done.store_string(stamp)
 		done.close()
-	if not assets.zips.has(path):
+	if not base and not assets.zips.has(path):
 		assets.zips.append(path)
 		_set_config("zips", assets.zips)
 	_say("Подключаю модели...")
@@ -2886,6 +2928,16 @@ func _unpack(path: String) -> void:
 	while worker.is_alive():
 		await get_tree().create_timer(0.1).timeout
 	worker.wait_to_finish()
+	if base:
+		mat_textures.clear()
+		glb_cache.clear()
+		if not objects.is_empty():
+			_rebuild(true)
+		var report := _model_report()
+		_say("Основа GTA SA подключена (карта не тронута). Не хватает моделей: %d" % report.missing)
+		if report.missing > 0 and not objects.is_empty():
+			_show_report()
+		return
 	# Из нескольких файлов берём тот, где больше всего объектов.
 	var best := ""
 	var best_count := 0
@@ -5477,7 +5529,7 @@ func _part_commit(mode: String) -> void:
 	_remember()
 	var index := part_index
 	var base: Dictionary = objects[index].duplicate(true)
-	for key in ["color", "texture", "gtex", "flat", "retex", "road", "glb"]:
+	for key in ["color", "texture", "gtex", "flat", "retex", "road", "glb", "mats"]:
 		base.erase(key)
 	base.src = -1
 	var first: Dictionary

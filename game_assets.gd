@@ -6,6 +6,7 @@ var files := {}       # "name.dff" -> [путь, смещение, размер]
 var txd_parent := {}
 var max_texture := 16384   # по умолчанию текстуры как в игре; уменьшаются только по выбору в меню
 const IMPORTS := "user://imports"
+const BASE := "user://base"   # основа GTA SA: читается первой, файлы карты её перекрывают
 var learned := {}           # номер -> имя модели из открытых карт
 var col_index := {}      # имя модели -> [файл .col, смещение записи]
 var _col_cache := {}
@@ -36,6 +37,7 @@ func scan(folder: String) -> String:
 	_texdb_files.clear()
 	_texdb_cache.clear()
 	_scan_dir(folder, 0)
+	_scan_packs(BASE, 0)
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
 	_numbered_models()
@@ -50,6 +52,7 @@ func merge_imports() -> void:
 	_meshes.clear()
 	_textures.clear()
 	_texdb_cache.clear()
+	_scan_packs(BASE, 0)
 	_scan_packs(IMPORTS, 0)
 	_read_cols()
 	_numbered_models()

@@ -53,8 +53,20 @@ func load_text(source: String, extension: String) -> Array:
 	var out: Array = []
 	if kind == "pwn":
 		var r := _pwn_regex()
+		var mat := RegEx.new()
+		mat.compile("SetDynamicObjectMaterial\\s*\\(\\s*\\w+\\s*,\\s*(\\d+)\\s*,\\s*-?\\d+\\s*,\\s*\"([^\"]*)\"\\s*,\\s*\"([^\"]*)\"")
 		for line in text.split("\n"):
 			if line.strip_edges().begins_with("//"):
+				continue
+			if line.contains("SetDynamicObjectMaterial(") or line.contains("SetObjectMaterial("):
+				var mm := mat.search(line)
+				if mm and not out.is_empty():
+					var txd := mm.get_string(2).to_lower()
+					var tex := mm.get_string(3).to_lower()
+					if txd != "none" and tex != "none" and tex != "":
+						var table: Dictionary = out.back().get("mats", {})
+						table[mm.get_string(1).to_int()] = tex + "|" + txd
+						out.back()["mats"] = table
 				continue
 			var m := r.search(line)
 			if m:
