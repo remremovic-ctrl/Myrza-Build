@@ -2743,12 +2743,24 @@ func _reset_document() -> void:
 
 
 func _new_map() -> void:
+	start_screen.hide()
+	report_dialog.hide()
+	zone_dialog.hide()
+	_drop_nodes()
 	map = MapIO.new()
 	objects = []
+	zone_cache = []
+	mat_textures.clear()
+	glb_cache.clear()
+	target = Vector3.ZERO
+	distance = 40.0
+	_update_camera()
+	_refresh_outliner()
 	current_path = ""
 	current_slot = ""
 	_reset_document()
-	_say("Новая карта")
+	_refresh_selection()
+	_say("Новая карта: пустая сцена. Добавьте объект (меню «Добавить») или откройте файл")
 
 
 ## Добавляет файл в открытую карту. Карта не заменяется и не теряется.
