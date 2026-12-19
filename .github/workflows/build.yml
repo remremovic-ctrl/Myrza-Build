@@ -25,8 +25,11 @@ jobs:
           godot --headless --import 2>&1 | tee check.log
           godot --headless --quit-after 120 2>&1 | tee -a check.log
           godot --headless --script res://tests/smoke.gd 2>&1 | tee -a check.log
-          if grep -E "SCRIPT ERROR|Parse Error|SMOKE FAIL" check.log; then exit 1; fi
+          godot --headless --script res://tests/trace_math_test.gd 2>&1 | tee -a check.log
+          godot --headless --script res://tests/tr_syn.gd 2>&1 | tee -a check.log
+          if grep -E "SCRIPT ERROR|Parse Error|SMOKE FAIL|^FAIL" check.log; then exit 1; fi
           grep "SMOKE OK" check.log
+          grep "FAILS 0" check.log
 
       - name: Export APK
         run: |

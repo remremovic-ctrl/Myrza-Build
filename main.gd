@@ -331,6 +331,7 @@ func _build_ui() -> void:
 	_build_fly_ui(layer)
 	_build_road_ui(layer)
 	_build_ruler_ui(layer)
+	_build_trace_ui(layer)
 	_build_part_ui(layer)
 	paint_bar.visible = false
 	paint_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
@@ -458,6 +459,7 @@ func _build_ui() -> void:
 		["Ровные цвета на всей карте вкл/выкл (без пятен)", _toggle_flat_all],
 		["Зоны карты (районы, интерьеры)...", _open_zones],
 		["Линейка вкл/выкл", _toggle_ruler],
+		["Трассировка дороги вкл/выкл", _toggle_trace],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
 		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
 		[],
@@ -1298,7 +1300,7 @@ func _refresh_selection() -> void:
 
 
 func _update_gizmo() -> void:
-	gizmo.visible = selected >= 0 and tool_mode != Tool.SELECT
+	gizmo.visible = selected >= 0 and tool_mode != Tool.SELECT and not trace_pretty
 	if gizmo.visible:
 		gizmo.position = nodes[selected].position
 		gizmo.scale = Vector3.ONE * distance * 0.14
@@ -2743,6 +2745,9 @@ func _reset_document() -> void:
 
 
 func _new_map() -> void:
+	if trace_mode:
+		_toggle_trace()
+	_trace_clear()
 	if part_mode:
 		_part_end()
 	if road_mode:
@@ -4150,6 +4155,8 @@ func _update_camera() -> void:
 	grid.position = Vector3(snappedf(target.x, 100.0), snappedf(target.y, 1.0), snappedf(target.z, 100.0))
 	# Дальние объекты не рисуются, но при отдалении дальность растёт.
 	camera.far = maxf(draw_distance, distance * 1.6 + 300.0)
+	if trace_mode and trace_path.size() > 1 and absf(_trace_width() / maxf(trace_width_used, 0.001) - 1.0) > 0.12:
+		_trace_rebuild_view()
 	_update_gizmo()
 	if marker_set:
 		_place_marker_visual()
@@ -4536,6 +4543,9 @@ func _tap(screen: Vector2) -> void:
 	var double := now - last_tap < 350 and screen.distance_to(last_tap_pos) < 30.0
 	last_tap = now
 	last_tap_pos = screen
+	if trace_mode:
+		_trace_tap(screen)
+		return
 	if ruler_mode:
 		_ruler_add(screen)
 		return
@@ -4787,6 +4797,8 @@ func _road_pick_done() -> void:
 
 
 func _road_begin() -> void:
+	if trace_mode:
+		_toggle_trace()
 	if selected < 0:
 		_say("Выберите кусок дороги, от которого продолжать")
 		return
@@ -5747,6 +5759,8 @@ func _build_ruler_ui(layer: CanvasLayer) -> void:
 func _toggle_ruler() -> void:
 	ruler_mode = not ruler_mode
 	ruler_bar.visible = ruler_mode
+	if ruler_mode and trace_mode:
+		_toggle_trace()
 	if ruler_mode:
 		road_mode = false
 		road_bar.visible = false
@@ -5872,3 +5886,961 @@ func _ruler_update() -> void:
 		ruler_info.text = "Последний: " + _seg_text(prev, last)
 		if ruler_pts.size() > 2:
 			ruler_info.text += "\nВсего: %.2f м" % total
+
+
+# ---------- трассировка дороги ----------
+## Инструмент измерения и отметки маршрута. Геометрию карты не меняет: рисует только линию поверх.
+
+const TraceMath := preload("res://trace_math.gd")
+
+var trace_mode := false
+var trace_pts: Array = []          # отметки А, Б, 3...: точки на поверхности (оси Godot)
+var trace_legs: Array = []         # по участку между соседними отметками: {"mode", "pts", "warn"}
+var trace_models := {}             # номера моделей дорог, на которые ставили отметки
+var trace_mats := {}               # текстуры дороги: узнаём по нажатиям и по названиям (road, asphalt...)
+const TRACE_WORDS := ["road", "asf", "asph", "polos", "higway", "highway", "doroga", "дорог", "hiway", "tarmac"]
+var trace_edit := "end"            # end - в конец, insert - вставить, move - сдвинуть, delete - удалить
+var trace_pick := -1               # отметка, выбранная для сдвига
+var trace_auto := true             # искать путь по кускам дороги, а не по прямой
+var trace_pretty := false
+var trace_report: Dictionary = {}
+var trace_path: Array = []
+var trace_anchor_at: Array = []
+var trace_width_used := 0.0
+var trace_bar := PanelContainer.new()
+var trace_info := Label.new()
+var trace_buttons := {}
+var trace_line := MeshInstance3D.new()
+var trace_edge := MeshInstance3D.new()
+var trace_root := Node3D.new()
+var trace_report_dialog := AcceptDialog.new()
+var trace_card := PanelContainer.new()
+var trace_card_label := Label.new()
+var trace_profile := Control.new()
+var trace_pretty_bar := HBoxContainer.new()
+var trace_hidden: Array = []
+var trace_layer: CanvasLayer
+
+
+func _build_trace_ui(layer: CanvasLayer) -> void:
+	trace_layer = layer
+	trace_bar.visible = false
+	trace_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	trace_bar.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	trace_bar.position.y = 56
+	var col := VBoxContainer.new()
+	trace_bar.add_child(col)
+	trace_info.text = "Трассировка: нажмите начальную точку А на дороге"
+	trace_info.add_theme_font_size_override("font_size", 16)
+	trace_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	trace_info.custom_minimum_size = Vector2(380, 0)
+	col.add_child(trace_info)
+	var row1 := HBoxContainer.new()
+	col.add_child(row1)
+	for item in [["end", "В конец"], ["insert", "Вставить"], ["move", "Сдвинуть"], ["delete", "Удалить"]]:
+		var b := _button(row1, item[1], _trace_set_edit.bind(item[0]))
+		b.toggle_mode = true
+		trace_buttons[item[0]] = b
+	var row2 := HBoxContainer.new()
+	col.add_child(row2)
+	var auto_b := _button(row2, "По дороге", _trace_toggle_auto)
+	trace_buttons["auto"] = auto_b
+	_button(row2, "Назад", _trace_undo)
+	_button(row2, "Вся трасса", _trace_frame)
+	_button(row2, "Завершить", _trace_finish)
+	var row3 := HBoxContainer.new()
+	col.add_child(row3)
+	_button(row3, "Красиво", _trace_pretty_on)
+	_button(row3, "Сохранить", _trace_save)
+	_button(row3, "Открыть", _trace_open)
+	_button(row3, "Выход", _toggle_trace)
+	layer.add_child(trace_bar)
+	_trace_set_edit("end")
+
+	trace_report_dialog.title = "Отчёт по трассе"
+	trace_report_dialog.dialog_autowrap = true
+	trace_report_dialog.ok_button_text = "Продолжить трассу"
+	trace_report_dialog.add_button("Сохранить", false, "save")
+	trace_report_dialog.custom_action.connect(func(action: StringName):
+		if action == &"save":
+			_trace_save())
+	ui.add_child(trace_report_dialog)
+
+	# Режим для скриншотов: карточка с итогами и профилем высот.
+	trace_card.visible = false
+	trace_card.position = Vector2(16, 16)
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.05, 0.07, 0.12, 0.82)
+	style.set_corner_radius_all(14)
+	style.content_margin_left = 16
+	style.content_margin_right = 16
+	style.content_margin_top = 12
+	style.content_margin_bottom = 12
+	trace_card.add_theme_stylebox_override("panel", style)
+	var card_col := VBoxContainer.new()
+	trace_card.add_child(card_col)
+	trace_card_label.add_theme_font_size_override("font_size", 20)
+	card_col.add_child(trace_card_label)
+	trace_profile.custom_minimum_size = Vector2(380, 110)
+	trace_profile.draw.connect(_trace_draw_profile)
+	card_col.add_child(trace_profile)
+	layer.add_child(trace_card)
+	trace_pretty_bar.visible = false
+	trace_pretty_bar.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	trace_pretty_bar.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	trace_pretty_bar.position.y -= 80
+	_button(trace_pretty_bar, "Скриншот", _trace_shot)
+	_button(trace_pretty_bar, "Карточка", func(): trace_card.visible = not trace_card.visible)
+	_button(trace_pretty_bar, "Вся трасса", _trace_frame)
+	_button(trace_pretty_bar, "Назад", _trace_pretty_off)
+	layer.add_child(trace_pretty_bar)
+
+	var line_mat := StandardMaterial3D.new()
+	line_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	line_mat.vertex_color_use_as_albedo = true
+	line_mat.no_depth_test = true
+	line_mat.render_priority = 20
+	line_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	trace_line.material_override = line_mat
+	var edge_mat := line_mat.duplicate()
+	edge_mat.render_priority = 10
+	trace_edge.material_override = edge_mat
+	add_child(trace_edge)
+	add_child(trace_line)
+	add_child(trace_root)
+	trace_line.visible = false
+	trace_edge.visible = false
+
+
+func _trace_set_edit(mode: String) -> void:
+	trace_edit = mode
+	trace_pick = -1
+	for key in ["end", "insert", "move", "delete"]:
+		if trace_buttons.has(key):
+			trace_buttons[key].button_pressed = key == mode
+	var hint := {"end": "Нажимайте точки вдоль дороги: трасса продолжится от последней отметки",
+		"insert": "Нажмите на дорогу рядом с линией: новая отметка встанет внутрь трассы",
+		"move": "Нажмите отметку, затем новое место для неё",
+		"delete": "Нажмите отметку, чтобы убрать её"}
+	if trace_info and trace_mode:
+		_trace_info_update(hint[mode])
+
+
+func _trace_toggle_auto() -> void:
+	trace_auto = not trace_auto
+	trace_buttons["auto"].text = "По дороге" if trace_auto else "Прямо"
+	_say("Новые участки: " + ("ищу путь по кускам дороги, повторяю изгибы" if trace_auto else "по прямой между отметками, высота по земле"))
+
+
+func _toggle_trace() -> void:
+	trace_mode = not trace_mode
+	trace_bar.visible = trace_mode
+	if trace_mode:
+		if ruler_mode:
+			_toggle_ruler()
+		if road_mode:
+			_road_cancel()
+		if part_mode:
+			_part_end()
+		trace_line.visible = not trace_path.is_empty()
+		trace_edge.visible = trace_line.visible
+		trace_root.visible = true
+		_trace_info_update("Трассировка: нажмите начальную точку А на дороге")
+	else:
+		trace_pick = -1
+		if trace_pretty:
+			_trace_pretty_off()
+		trace_line.visible = false
+		trace_edge.visible = false
+		trace_root.visible = false
+
+
+func _trace_clear() -> void:
+	trace_pts = []
+	trace_legs = []
+	trace_models = {}
+	trace_mats = {}
+	trace_pick = -1
+	trace_path = []
+	trace_report = {}
+	_trace_rebuild_view()
+
+
+func _trace_info_update(extra := "") -> void:
+	var t := ""
+	if trace_pts.size() >= 2:
+		t = "Трасса: %s, отметок %d, поворотов %d" % [TraceMath.meters(trace_report.get("length", 0.0)), trace_pts.size(), trace_report.get("turns", []).size()]
+	elif trace_pts.size() == 1:
+		t = "Отметка А есть. Нажмите следующую точку по ходу дороги"
+	else:
+		t = "Трассировка: нажмите начальную точку А на дороге"
+	trace_info.text = t + ("\n" + extra if extra != "" else "")
+
+
+## Точка на поверхности под пальцем и номер объекта.
+func _trace_surface(screen: Vector2) -> Dictionary:
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := -1.0
+	var best_i := -1
+	for i in nodes.size():
+		var d := _hit(i, screen)
+		if d >= 0.0 and (best < 0.0 or d < best):
+			best = d
+			best_i = i
+	if best_i < 0:
+		return {}
+	return {"p": origin + direction * best, "i": best_i}
+
+
+func _trace_anchor_near(screen: Vector2, radius := 40.0) -> int:
+	var best := -1
+	var best_d := radius
+	for k in trace_pts.size():
+		var p: Vector3 = trace_pts[k]
+		if camera.is_position_behind(p):
+			continue
+		var d := camera.unproject_position(p).distance_to(screen)
+		if d < best_d:
+			best_d = d
+			best = k
+	return best
+
+
+## Номер участка, к линии которого ближе всего палец (в пикселях), или -1.
+func _trace_leg_near(screen: Vector2, radius := 28.0) -> int:
+	var best := -1
+	var best_d := radius
+	for k in trace_legs.size():
+		var pts: Array = trace_legs[k].pts
+		var step := maxi(1, pts.size() / 200)
+		var prev := Vector2.ZERO
+		var have := false
+		for j in range(0, pts.size(), step):
+			var p: Vector3 = pts[j]
+			if camera.is_position_behind(p):
+				have = false
+				continue
+			var s := camera.unproject_position(p)
+			if have:
+				var d := _dist_to_segment(screen, prev, s)
+				if d < best_d:
+					best_d = d
+					best = k
+			prev = s
+			have = true
+	return best
+
+
+static func _dist_to_segment(p: Vector2, a: Vector2, b: Vector2) -> float:
+	var ab := b - a
+	var len2 := ab.length_squared()
+	if len2 < 0.0001:
+		return p.distance_to(a)
+	return p.distance_to(a + ab * clampf((p - a).dot(ab) / len2, 0.0, 1.0))
+
+
+func _trace_tap(screen: Vector2) -> void:
+	if trace_pretty:
+		return
+	match trace_edit:
+		"delete":
+			var k := _trace_anchor_near(screen)
+			if k < 0:
+				_say("Нажмите прямо на отметку")
+				return
+			_trace_remove(k)
+			return
+		"move":
+			if trace_pick < 0:
+				trace_pick = _trace_anchor_near(screen)
+				if trace_pick < 0:
+					_say("Сначала нажмите отметку, которую двигаем")
+				else:
+					_say("Отметка %s выбрана: нажмите новое место" % TraceMath.label(trace_pick))
+				_trace_rebuild_view()
+				return
+	var hit := _trace_surface(screen)
+	if hit.is_empty():
+		_say("Мимо: здесь нет поверхности (возможно, модели ещё не загрузились)")
+		return
+	var point: Vector3 = hit.p
+	if hit.i >= 0 and objects[hit.i].model >= 0:
+		trace_models[objects[hit.i].model] = true
+	if trace_edit != "move" or trace_pick >= 0:
+		_trace_learn_surface(hit.i, screen)
+	match trace_edit:
+		"move":
+			_trace_move(trace_pick, point)
+			trace_pick = -1
+		"insert":
+			var leg := _trace_leg_near(screen)
+			if leg < 0:
+				_say("Нажмите рядом с линией трассы, чтобы вставить отметку в неё")
+				return
+			_trace_insert(leg + 1, point)
+		_:
+			_trace_append(point)
+
+
+func _trace_append(point: Vector3) -> void:
+	trace_pts.append(point)
+	if trace_pts.size() > 1:
+		trace_legs.append(_trace_leg(trace_pts[trace_pts.size() - 2], point))
+	_trace_changed()
+
+
+func _trace_insert(at: int, point: Vector3) -> void:
+	trace_pts.insert(at, point)
+	trace_legs[at - 1] = _trace_leg(trace_pts[at - 1], point)
+	trace_legs.insert(at, _trace_leg(point, trace_pts[at + 1]))
+	_trace_changed()
+
+
+func _trace_move(k: int, point: Vector3) -> void:
+	trace_pts[k] = point
+	if k > 0:
+		trace_legs[k - 1] = _trace_leg(trace_pts[k - 1], point)
+	if k < trace_legs.size():
+		trace_legs[k] = _trace_leg(point, trace_pts[k + 1])
+	_trace_changed()
+
+
+func _trace_remove(k: int) -> void:
+	if trace_pts.size() == 1:
+		_trace_clear()
+		_trace_info_update()
+		return
+	if k == 0:
+		trace_legs.remove_at(0)
+	elif k == trace_pts.size() - 1:
+		trace_legs.remove_at(k - 1)
+	else:
+		trace_legs[k - 1] = _trace_leg(trace_pts[k - 1], trace_pts[k + 1])
+		trace_legs.remove_at(k)
+	trace_pts.remove_at(k)
+	_trace_changed()
+
+
+func _trace_undo() -> void:
+	if trace_pts.is_empty():
+		return
+	_trace_remove(trace_pts.size() - 1)
+
+
+## Склеивает участки, считает отчёт и перерисовывает линию.
+func _trace_changed() -> void:
+	trace_path = []
+	trace_anchor_at = []
+	var modes: Array = []
+	for k in trace_legs.size():
+		var pts: Array = trace_legs[k].pts
+		if k == 0:
+			trace_anchor_at.append(0)
+			trace_path.append_array(pts)
+		else:
+			trace_path.append_array(pts.slice(1))
+		trace_anchor_at.append(trace_path.size() - 1)
+		var text: String = trace_legs[k].mode
+		if trace_legs[k].warn > 0:
+			text += ", нет поверхности в %d точках" % trace_legs[k].warn
+		modes.append(text)
+	trace_report = TraceMath.report(trace_path, trace_anchor_at, modes) if trace_path.size() > 1 else {}
+	_trace_rebuild_view()
+	var problems := 0
+	for leg in trace_legs:
+		problems += leg.warn
+	var extra := ""
+	if not trace_legs.is_empty() and trace_legs.back().mode == "по прямой" and trace_auto:
+		extra = "Путь по дороге между этими отметками не найден: линия по прямой. Добавьте точки ближе."
+	elif problems > 0:
+		extra = "Местами нет земли под линией: модели не загружены или дыра в карте"
+	_trace_info_update(extra)
+	_remember_trace()
+
+
+func _remember_trace() -> void:
+	autosave_needed = autosave_needed or not objects.is_empty()
+
+
+# ---------- прокладка участка по дороге и рельефу ----------
+
+## Участок между отметками: путь по кускам дороги (изгибы), потом высота по земле через каждый метр.
+func _trace_leg(a: Vector3, b: Vector3) -> Dictionary:
+	var span := TraceMath.flat_dist(a, b)
+	var margin := maxf(40.0, span * 0.3)
+	var lo := Vector2(minf(a.x, b.x) - margin, minf(a.z, b.z) - margin)
+	var hi := Vector2(maxf(a.x, b.x) + margin, maxf(a.z, b.z) + margin)
+	# Кандидаты: объекты, попадающие в коридор вокруг участка.
+	var around: Array = []
+	var boxes := {}
+	for i in nodes.size():
+		var node: Node3D = nodes[i]
+		if not node.visible:
+			continue
+		var wb: AABB = node.global_transform * _bounds(node)
+		if wb.end.x < lo.x or wb.position.x > hi.x or wb.end.z < lo.y or wb.position.z > hi.y:
+			continue
+		around.append(i)
+		boxes[i] = wb
+	var mode := "по прямой"
+	var line: Array = [a, b]
+	var from_surface := false
+	if trace_auto and span > 1.0:
+		# 1) по самой поверхности дороги (одна большая модель или много кусков)
+		var rastered: Variant = _trace_raster_route(a, b, around, lo, hi)
+		if rastered != null:
+			line = rastered
+			mode = "по дороге"
+			from_surface = true
+		else:
+			# 2) по соединённым кускам дороги
+			var found: Variant = _trace_route(around, boxes, a, b, false)
+			mode = "по дороге (куски)"
+			if found == null:
+				found = _trace_route(around, boxes, a, b, true)
+				mode = "по дороге (широкий поиск)"
+			if found != null:
+				line = TraceMath.centerline(a, found, b)
+			else:
+				mode = "по прямой"
+	var shaped: Array = TraceMath.smooth(line, 2 if not from_surface else 3) if line.size() > 2 else line
+	var step := maxf(1.0, TraceMath.length_flat(shaped) / 4000.0)
+	var samples := TraceMath.resample(shaped, step)
+	var sampler := _trace_sampler(around, boxes)
+	var warn := 0
+	var y := a.y
+	for k in samples.size():
+		var p: Vector3 = samples[k]
+		var h := _trace_height(sampler, p.x, p.z, y + 2.5, true)
+		if h == -INF:
+			h = _trace_height(sampler, p.x, p.z, y + 2.5, false)
+		if h == -INF:
+			warn += 1
+			h = y
+		y = h
+		samples[k] = Vector3(p.x, h, p.z)
+	return {"mode": mode, "pts": samples, "warn": warn}
+
+
+func _trace_is_road_key(key: String) -> bool:
+	if key == "":
+		return false
+	if trace_mats.has(key):
+		return true
+	var low := key.to_lower()
+	for word in TRACE_WORDS:
+		if low.contains(word):
+			return true
+	return false
+
+
+## По каждой поверхности модели отдельное треугольное дерево: так узнаём, какая текстура под пальцем.
+func _trace_surface_tris(mesh: Mesh) -> Array:
+	if mesh.has_meta("trace_tris"):
+		return mesh.get_meta("trace_tris")
+	var list: Array = []
+	for si in mesh.get_surface_count():
+		var one := ArrayMesh.new()
+		one.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, mesh.surface_get_arrays(si))
+		list.append(one.generate_triangle_mesh())
+	mesh.set_meta("trace_tris", list)
+	return list
+
+
+## Запоминает текстуру поверхности под нажатием как «дорога».
+func _trace_learn_surface(index: int, screen: Vector2) -> void:
+	if index < 0:
+		return
+	var origin := camera.project_ray_origin(screen)
+	var direction := camera.project_ray_normal(screen)
+	var best := INF
+	var key := ""
+	for mi in _meshes_of(nodes[index]):
+		if mi.has_meta("placeholder") or mi.mesh == null:
+			continue
+		var local: Transform3D = mi.global_transform.affine_inverse()
+		var tris := _trace_surface_tris(mi.mesh)
+		for si in tris.size():
+			if tris[si] == null:
+				continue
+			var found: Dictionary = (tris[si] as TriangleMesh).intersect_ray(local * origin, (local.basis * direction).normalized())
+			if found.is_empty():
+				continue
+			var d := origin.distance_to(mi.global_transform * (found.position as Vector3))
+			if d < best:
+				best = d
+				key = _mat_key(mi.mesh.surface_get_material(si))
+	if key != "":
+		trace_mats[key] = true
+
+
+## Дорожные треугольники рядом, растром на сетке; на нём ищем путь по середине дороги.
+func _trace_raster_route(a: Vector3, b: Vector3, around: Array, lo: Vector2, hi: Vector2) -> Variant:
+	var cell := clampf(maxf(hi.x - lo.x, hi.y - lo.y) / 380.0, 1.0, 4.0)
+	var w := int(ceil((hi.x - lo.x) / cell))
+	var h := int(ceil((hi.y - lo.y) / cell))
+	while w * h > 160000:
+		cell *= 1.25
+		w = int(ceil((hi.x - lo.x) / cell))
+		h = int(ceil((hi.y - lo.y) / cell))
+	var mask := PackedByteArray()
+	mask.resize(w * h)
+	var level := PackedFloat32Array()
+	level.resize(w * h)
+	var covered := 0
+	for i in around:
+		for mi in _meshes_of(nodes[i]):
+			if mi.has_meta("placeholder") or mi.mesh == null:
+				continue
+			var mesh: Mesh = mi.mesh
+			for si in mesh.get_surface_count():
+				if not _trace_is_road_key(_mat_key(mesh.surface_get_material(si))):
+					continue
+				var data := _trace_surface_data(mesh, si)
+				if data.is_empty():
+					continue
+				var world: PackedVector3Array = mi.global_transform * (data[0] as PackedVector3Array)
+				covered += _trace_rasterize(world, data[1], lo, cell, w, h, mask, level)
+	if covered == 0:
+		return null
+	var from := TraceMath.snap_cell(mask, w, h, int((a.x - lo.x) / cell), int((a.z - lo.y) / cell), int(6.0 / cell) + 1)
+	var to := TraceMath.snap_cell(mask, w, h, int((b.x - lo.x) / cell), int((b.z - lo.y) / cell), int(6.0 / cell) + 1)
+	if from < 0 or to < 0:
+		return null
+	var edge := TraceMath.edge_distance(mask, w, h)
+	var cells := TraceMath.astar(mask, level, w, h, cell, from, to, edge)
+	if cells.is_empty():
+		return null
+	var poly: Array = []
+	for ci in cells:
+		poly.append(Vector3(lo.x + (ci % w + 0.5) * cell, level[ci], lo.y + (ci / w + 0.5) * cell))
+	poly = TraceMath.simplify(poly, cell * 0.6)
+	var out: Array = []
+	if TraceMath.flat_dist(a, poly[0]) > cell * 1.2:
+		out.append(a)
+	out.append_array(poly)
+	if TraceMath.flat_dist(b, out.back()) > cell * 1.2:
+		out.append(b)
+	if out.size() < 2:
+		return null
+	return out
+
+
+func _trace_surface_data(mesh: Mesh, si: int) -> Array:
+	var key := "trace_s%d" % si
+	if mesh.has_meta(key):
+		return mesh.get_meta(key)
+	var arrays := mesh.surface_get_arrays(si)
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var idx = arrays[Mesh.ARRAY_INDEX]
+	var indices := PackedInt32Array()
+	if idx is PackedInt32Array and idx.size() > 0:
+		indices = idx
+	else:
+		indices.resize(verts.size())
+		for k in verts.size():
+			indices[k] = k
+	var data: Array = [verts, indices]
+	mesh.set_meta(key, data)
+	return data
+
+
+## Закрашивает клетки под горизонтальными треугольниками; возвращает число закрашенных.
+func _trace_rasterize(world: PackedVector3Array, indices: PackedInt32Array, lo: Vector2, cell: float, w: int, h: int, mask: PackedByteArray, level: PackedFloat32Array) -> int:
+	var hi_x := lo.x + w * cell
+	var hi_z := lo.y + h * cell
+	var count := 0
+	for t in range(0, indices.size() - 2, 3):
+		var p0 := world[indices[t]]
+		var p1 := world[indices[t + 1]]
+		var p2 := world[indices[t + 2]]
+		var min_x := minf(p0.x, minf(p1.x, p2.x))
+		var max_x := maxf(p0.x, maxf(p1.x, p2.x))
+		var min_z := minf(p0.z, minf(p1.z, p2.z))
+		var max_z := maxf(p0.z, maxf(p1.z, p2.z))
+		if max_x < lo.x or min_x > hi_x or max_z < lo.y or min_z > hi_z:
+			continue
+		var normal := (p1 - p0).cross(p2 - p0)
+		var nl := normal.length()
+		if nl < 0.000001 or absf(normal.y) < 0.35 * nl:
+			continue   # стенки и бордюры не дорога
+		var inv := 1.0 / ((p1.z - p2.z) * (p0.x - p2.x) + (p2.x - p1.x) * (p0.z - p2.z))
+		var ix0 := clampi(int(floor((min_x - lo.x) / cell)), 0, w - 1)
+		var ix1 := clampi(int(floor((max_x - lo.x) / cell)), 0, w - 1)
+		var iz0 := clampi(int(floor((min_z - lo.y) / cell)), 0, h - 1)
+		var iz1 := clampi(int(floor((max_z - lo.y) / cell)), 0, h - 1)
+		for iz in range(iz0, iz1 + 1):
+			var pz := lo.y + (iz + 0.5) * cell
+			for ix in range(ix0, ix1 + 1):
+				var px := lo.x + (ix + 0.5) * cell
+				var l0 := ((p1.z - p2.z) * (px - p2.x) + (p2.x - p1.x) * (pz - p2.z)) * inv
+				var l1 := ((p2.z - p0.z) * (px - p2.x) + (p0.x - p2.x) * (pz - p2.z)) * inv
+				var l2 := 1.0 - l0 - l1
+				if l0 < -0.001 or l1 < -0.001 or l2 < -0.001:
+					continue
+				var y := l0 * p0.y + l1 * p1.y + l2 * p2.y
+				var at := iz * w + ix
+				if mask[at] == 0:
+					mask[at] = 1
+					level[at] = y
+					count += 1
+				elif y > level[at]:
+					level[at] = y
+	return count
+
+
+func _trace_is_road(i: int) -> bool:
+	var o: Dictionary = objects[i]
+	return o.has("road") or trace_models.has(o.model)
+
+
+## Куски дороги рядом: сначала модели отмеченных точек, при неудаче любые плоские объекты.
+func _trace_route(around: Array, boxes: Dictionary, a: Vector3, b: Vector3, wide: bool) -> Variant:
+	var list: Array = []
+	for i in around:
+		var wb: AABB = boxes[i]
+		var longest := maxf(wb.size.x, wb.size.z)
+		if longest < 2.0 or wb.size.y > (3.0 if wide else 10.0) or _trace_placeholder(nodes[i]):
+			continue
+		if not wide and not _trace_is_road(i):
+			continue
+		list.append(wb)
+	if list.size() > 2500:
+		return null
+	return TraceMath.route(list, a, b, 1.0)
+
+
+func _trace_placeholder(node: Node3D) -> bool:
+	for mi in _meshes_of(node):
+		if not mi.has_meta("placeholder"):
+			return false
+	return true
+
+
+## Быстрый поиск высоты: сетка по плану, меши и их треугольники запоминаются на время участка.
+func _trace_sampler(around: Array, boxes: Dictionary) -> Dictionary:
+	var cell := 16.0
+	var all := {}
+	var road := {}
+	var meshes := {}
+	for i in around:
+		var parts: Array = []
+		for mi in _meshes_of(nodes[i]):
+			if mi.has_meta("placeholder"):
+				continue
+			var tri = mi.mesh.get_meta("tri") if mi.mesh.has_meta("tri") else null
+			if tri == null:
+				tri = mi.mesh.generate_triangle_mesh()
+				mi.mesh.set_meta("tri", tri)
+			if tri != null:
+				parts.append([mi.global_transform.affine_inverse(), mi.global_transform, tri])
+		if parts.is_empty():
+			continue
+		meshes[i] = parts
+		var wb: AABB = boxes[i]
+		var is_road := _trace_is_road(i)
+		for cx in range(int(floor(wb.position.x / cell)), int(floor(wb.end.x / cell)) + 1):
+			for cz in range(int(floor(wb.position.z / cell)), int(floor(wb.end.z / cell)) + 1):
+				var key := Vector2i(cx, cz)
+				if not all.has(key):
+					all[key] = []
+				all[key].append(i)
+				if is_road:
+					if not road.has(key):
+						road[key] = []
+					road[key].append(i)
+	return {"cell": cell, "all": all, "road": road, "meshes": meshes, "boxes": boxes}
+
+
+## Верхняя поверхность ниже from_y под точкой (x, z); -INF, если нет.
+func _trace_height(sampler: Dictionary, x: float, z: float, from_y: float, only_road: bool) -> float:
+	var key := Vector2i(int(floor(x / sampler.cell)), int(floor(z / sampler.cell)))
+	var grid: Dictionary = sampler.road if only_road else sampler.all
+	if not grid.has(key):
+		return -INF
+	var best := -INF
+	var origin := Vector3(x, from_y, z)
+	for i in grid[key]:
+		var wb: AABB = sampler.boxes[i]
+		if x < wb.position.x or x > wb.end.x or z < wb.position.z or z > wb.end.z or wb.position.y > from_y:
+			continue
+		for part in sampler.meshes[i]:
+			var inverse: Transform3D = part[0]
+			var found: Dictionary = (part[2] as TriangleMesh).intersect_ray(inverse * origin, (inverse.basis * Vector3.DOWN).normalized())
+			if not found.is_empty():
+				var world: Transform3D = part[1]
+				var yy: float = (world * (found.position as Vector3)).y
+				if yy <= from_y + 0.001:
+					best = maxf(best, yy)
+	return best
+
+
+# ---------- отрисовка линии и отметок ----------
+
+func _trace_width() -> float:
+	return clampf(distance * 0.012, 0.5, 10.0) * (1.8 if trace_pretty else 1.0)
+
+
+func _trace_rebuild_view() -> void:
+	for c in trace_root.get_children():
+		c.queue_free()
+	trace_width_used = _trace_width()
+	if trace_path.size() < 2:
+		trace_line.mesh = null
+		trace_edge.mesh = null
+	else:
+		var w := trace_width_used
+		var colors := TraceMath.gradient(trace_path.size()) if trace_pretty else PackedColorArray()
+		if colors.is_empty():
+			colors.resize(trace_path.size())
+			colors.fill(Color(1.0, 0.2, 0.55))
+		var main_arrays: Array = TraceMath.ribbon(trace_path, w, 0.2, colors)
+		var edge_colors := PackedColorArray()
+		edge_colors.resize(trace_path.size())
+		edge_colors.fill(Color(1, 1, 1))
+		var edge_arrays: Array = TraceMath.ribbon(trace_path, w * 1.6, 0.15, edge_colors)
+		trace_line.mesh = _trace_mesh(main_arrays)
+		trace_edge.mesh = _trace_mesh(edge_arrays)
+		trace_line.visible = trace_mode
+		trace_edge.visible = trace_mode
+	var w2 := _trace_width()
+	for k in trace_pts.size():
+		var p: Vector3 = trace_pts[k]
+		var sphere := MeshInstance3D.new()
+		var mesh := SphereMesh.new()
+		mesh.radius = w2 * 1.3
+		mesh.height = w2 * 2.6
+		sphere.mesh = mesh
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.no_depth_test = true
+		m.render_priority = 30
+		var first := k == 0
+		var last := k == trace_pts.size() - 1 and k > 0
+		m.albedo_color = Color(0.2, 0.95, 0.35) if first else (Color(1.0, 0.2, 0.2) if last else Color(1.0, 0.9, 0.2))
+		if k == trace_pick:
+			m.albedo_color = Color(1, 1, 1)
+		sphere.material_override = m
+		sphere.position = p + Vector3(0, 0.3, 0)
+		trace_root.add_child(sphere)
+		var label := Label3D.new()
+		label.text = TraceMath.label(k)
+		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		label.fixed_size = true
+		label.no_depth_test = true
+		label.pixel_size = 0.0016 if trace_pretty else 0.0013
+		label.modulate = Color(1, 1, 1)
+		label.outline_size = 12
+		label.outline_modulate = Color(0, 0, 0)
+		label.render_priority = 40
+		label.position = p + Vector3(0, w2 * 3.2 + 1.0, 0)
+		trace_root.add_child(label)
+	if trace_pretty and trace_path.size() > 1:
+		_trace_milestones()
+
+
+func _trace_mesh(arrays: Array) -> ArrayMesh:
+	var mesh := ArrayMesh.new()
+	var data: Array = []
+	data.resize(Mesh.ARRAY_MAX)
+	data[Mesh.ARRAY_VERTEX] = arrays[0]
+	data[Mesh.ARRAY_NORMAL] = arrays[1]
+	data[Mesh.ARRAY_COLOR] = arrays[2]
+	data[Mesh.ARRAY_INDEX] = arrays[3]
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, data)
+	return mesh
+
+
+## Подписи расстояния вдоль трассы для красивого вида.
+func _trace_milestones() -> void:
+	var total: float = trace_report.get("length", 0.0)
+	var every := 100.0 if total <= 2000.0 else (500.0 if total <= 10000.0 else 1000.0)
+	var cum := TraceMath.cumulative(trace_path)
+	var next := every
+	for i in trace_path.size():
+		if cum[i] >= next and next < total - every * 0.3:
+			var label := Label3D.new()
+			label.text = ("%d м" % next) if next < 1000.0 else ("%.1f км" % (next / 1000.0))
+			label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			label.fixed_size = true
+			label.no_depth_test = true
+			label.pixel_size = 0.0012
+			label.modulate = Color(1, 1, 0.6)
+			label.outline_size = 10
+			label.outline_modulate = Color(0, 0, 0)
+			label.render_priority = 40
+			label.position = (trace_path[i] as Vector3) + Vector3(0, _trace_width() * 1.6 + 0.8, 0)
+			trace_root.add_child(label)
+			next += every
+
+
+func _trace_frame() -> void:
+	if trace_path.size() < 2:
+		_say("Трасса ещё не проложена")
+		return
+	var box := AABB(trace_path[0], Vector3.ZERO)
+	for p in trace_path:
+		box = box.expand(p)
+	target = box.get_center()
+	distance = clampf(maxf(box.size.x, box.size.z) * 1.1 + 20.0, 30.0, 9000.0)
+	_view(yaw, -PI / 2.0)
+	_update_camera()
+
+
+# ---------- отчёт ----------
+
+func _trace_names() -> Array:
+	var out: Array = []
+	for k in trace_pts.size():
+		out.append(TraceMath.label(k))
+	return out
+
+
+func _trace_text() -> String:
+	if trace_report.is_empty():
+		return "Трасса не проложена: поставьте хотя бы две отметки."
+	var text := TraceMath.report_text(trace_report, _trace_names())
+	text += "\nЛиния только измеряет и отмечает: геометрия дороги и земли не менялась."
+	return text
+
+
+func _trace_finish() -> void:
+	if trace_report.is_empty():
+		_say("Поставьте хотя бы две отметки")
+		return
+	touches.clear()
+	trace_report_dialog.dialog_text = _trace_text()
+	trace_report_dialog.popup_centered(Vector2i(760, 620))
+
+
+# ---------- сохранение и открытие ----------
+
+func _trace_save() -> void:
+	if trace_report.is_empty():
+		_say("Нечего сохранять: поставьте хотя бы две отметки")
+		return
+	_ask_file(true, ["json"], _trace_save_to, "trace.json")
+
+
+func _trace_save_to(path: String) -> void:
+	var json := TraceMath.to_json(trace_pts, trace_legs.map(func(leg): return leg.mode), trace_path, trace_report, _trace_names())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		_say("Не удалось записать " + path)
+		return
+	f.store_string(json)
+	f.close()
+	var report_path := path.get_basename() + "_report.txt"
+	var t := FileAccess.open(report_path, FileAccess.WRITE)
+	if t:
+		t.store_string(_trace_text())
+		t.close()
+	_say("Трасса сохранена: %s и отчёт %s" % [path.get_file(), report_path.get_file()])
+
+
+func _trace_open() -> void:
+	_ask_file(false, ["*.json"], _trace_open_from)
+
+
+func _trace_open_from(path: String) -> void:
+	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if not (data is Dictionary) or not data.has("myrza_trace"):
+		_say("Это не файл трассы")
+		return
+	_trace_clear()
+	for a in data.anchors:
+		var p := Vector3(a[0], a[1], a[2])
+		_trace_append(p)
+	_trace_frame()
+	_say("Трасса открыта: можно продолжать с последней отметки")
+
+
+# ---------- красивый вид и скриншот ----------
+
+func _trace_pretty_on() -> void:
+	if trace_path.size() < 2:
+		_say("Сначала проложите трассу: нужны две отметки")
+		return
+	trace_pretty = true
+	_update_gizmo()
+	trace_hidden = []
+	for c in ui.get_children():
+		if c is Control and c.visible:
+			c.visible = false
+			trace_hidden.append(c)
+	for c in trace_layer.get_children():
+		if c is Control and c != ui and c.visible and c != trace_card and c != trace_pretty_bar:
+			c.visible = false
+			trace_hidden.append(c)
+	grid.visible = false
+	trace_card.visible = true
+	trace_pretty_bar.visible = true
+	_trace_fill_card()
+	_trace_frame()
+	_trace_rebuild_view()
+
+
+func _trace_pretty_off() -> void:
+	trace_pretty = false
+	_update_gizmo()
+	for c in trace_hidden:
+		if is_instance_valid(c):
+			c.visible = true
+	trace_hidden = []
+	grid.visible = true
+	trace_card.visible = false
+	trace_pretty_bar.visible = false
+	trace_bar.visible = trace_mode
+	_trace_rebuild_view()
+
+
+func _trace_fill_card() -> void:
+	var r := trace_report
+	var names := _trace_names()
+	var text := "Трасса %s → %s\n" % [names[0], names.back()]
+	text += "Длина: %s\n" % TraceMath.meters(r.length)
+	text += "Поворотов: %d\n" % r.turns.size()
+	text += "Высота: от %.0f до %.0f м, перепад %.0f м\n" % [r.min, r.max, r.max - r.min]
+	text += "Подъём %.0f м, спуск %.0f м, макс. уклон %.0f%%" % [r.up, r.down, r.max_slope]
+	trace_card_label.text = text
+	trace_profile.queue_redraw()
+
+
+## Профиль высот: по горизонтали расстояние, по вертикали высота; отметки и повороты.
+func _trace_draw_profile() -> void:
+	if trace_path.size() < 2 or trace_report.is_empty():
+		return
+	var size := trace_profile.size
+	var cum := TraceMath.cumulative(trace_path)
+	var heights := TraceMath.smooth_heights(trace_path)
+	var total := cum[cum.size() - 1]
+	var lo: float = trace_report.min
+	var span := maxf(trace_report.max - lo, 1.0)
+	var pad := 6.0
+	var pts := PackedVector2Array()
+	for i in trace_path.size():
+		pts.append(Vector2(pad + (size.x - pad * 2.0) * cum[i] / maxf(total, 0.01), size.y - pad - (size.y - pad * 2.0) * (heights[i] - lo) / span))
+	var fill := PackedVector2Array(pts)
+	fill.append(Vector2(pts[pts.size() - 1].x, size.y - pad))
+	fill.append(Vector2(pts[0].x, size.y - pad))
+	trace_profile.draw_colored_polygon(fill, Color(1.0, 0.3, 0.55, 0.25))
+	trace_profile.draw_polyline(pts, Color(1.0, 0.45, 0.65), 2.5, true)
+	for k in trace_anchor_at.size():
+		var x: float = pts[trace_anchor_at[k]].x
+		trace_profile.draw_line(Vector2(x, pad), Vector2(x, size.y - pad), Color(1, 1, 1, 0.5), 1.0)
+		trace_profile.draw_string(ThemeDB.fallback_font, Vector2(x + 3, pad + 12), TraceMath.label(k), HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(1, 1, 1))
+
+
+func _trace_shot() -> void:
+	trace_pretty_bar.visible = false
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var image := get_viewport().get_texture().get_image()
+	trace_pretty_bar.visible = trace_pretty
+	if image == null or image.get_width() == 0:
+		_say("Не удалось снять экран")
+		return
+	_ask_file(true, ["png"], func(path: String):
+		var error := image.save_png(path)
+		_say(("Скриншот сохранён: " + path) if error == OK else "Не удалось сохранить скриншот"), "trace.png")
