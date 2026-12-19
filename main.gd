@@ -2743,6 +2743,20 @@ func _reset_document() -> void:
 
 
 func _new_map() -> void:
+	if part_mode:
+		_part_end()
+	if road_mode:
+		_road_cancel()
+	if ruler_mode:
+		_toggle_ruler()
+	_ruler_reset()
+	road_template = []
+	road_keep = []
+	road_src = -1
+	marker_set = false
+	spawn_pin.visible = false
+	marker.visible = false
+	touches.clear()
 	start_screen.hide()
 	report_dialog.hide()
 	zone_dialog.hide()
@@ -3079,17 +3093,11 @@ func _open_pack(placed: Array) -> void:
 	_say("Карта из архива: объектов %d, без модели %d. Сохраните её: Файл → Сохранить." % [objects.size(), missing])
 
 
-## Открывает то, на чём остановились. Если в прошлый раз на этом месте
-## приложение закрылось (например не хватило памяти), сам больше не открывает.
+## При запуске ничего не открывает само: на стартовом экране выбор
+## «Продолжить», «Новая карта», «Открыть карту».
 func _reopen_last(config: ConfigFile) -> void:
-	var crashed: bool = config.get_value("main", "restoring", false)
-	if crashed or not FileAccess.file_exists(AUTOSAVE):
-		_set_config("restoring", false)
-		start_screen.popup_centered.call_deferred()
-		return
-	_set_config("restoring", true)
-	_restore()
-	get_tree().create_timer(4.0).timeout.connect(_set_config.bind("restoring", false))
+	_set_config("restoring", false)
+	start_screen.popup_centered.call_deferred()
 
 
 ## Запоминает карту и камеру. Пустой сценой прошлую работу не затирает.
