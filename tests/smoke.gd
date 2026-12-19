@@ -403,6 +403,11 @@ func _run() -> void:
 	if not FileAccess.file_exists("user://backup_test/autosave.json") or not DirAccess.dir_exists_absolute("user://backup_test/slots"):
 		_fail("backup mirror")
 		return
+	var gj := JSON.stringify({"chunk_size": 100, "objects": [{"model": 1337, "pos": [1, 2, 3], "rot": [0, 0, 90], "scale": 1.0, "file": "models/a.glb"}]})
+	var gs: String = main._godot_to_scene(gj, "user://x")
+	if not main._load_scene(gs) or main.objects.size() != 1 or main.objects[0].model != 1337 or not is_equal_approx(main.objects[0].rot.z, 90.0):
+		_fail("godot folder reopen")
+		return
 	print("SMOKE OK")
 	quit(0)
 

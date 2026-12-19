@@ -2798,11 +2798,14 @@ func _add_from_file(path: String) -> void:
 
 func _open_file(path: String) -> void:
 	var kind := path.get_extension().to_lower()
+	var from_zip := ""
 	if kind.begins_with("zip"):
 		if await _open_project_zip(path):
 			return
-		_import_zip(path)
-		return
+		from_zip = _godot_scene_in_zip(path)
+		if from_zip == "":
+			_import_zip(path)
+			return
 	if kind == "glb" or kind == "dff":
 		_add_glb(path)
 		_focus()
@@ -2810,14 +2813,15 @@ func _open_file(path: String) -> void:
 	if kind == "rar" or kind == "7z":
 		_say("RAR и 7z не поддерживаются: перепакуйте в ZIP")
 		return
-	var content := FileAccess.get_file_as_string(path)
+	var content := from_zip if from_zip != "" else FileAccess.get_file_as_string(path)
 	if content == "":
 		_say("Не удалось прочитать файл (нужна кодировка UTF-8 и доступ к файлам)")
 		return
 	_say("Загружаю...")
 	await get_tree().process_frame
 	await get_tree().process_frame
-	if path.get_extension().to_lower() == "json":
+	if from_zip != "" or path.get_extension().to_lower() == "json":
+		content = _godot_to_scene(content, path.get_base_dir())
 		if not _load_scene(content):
 			_say("Это не файл сцены редактора")
 			return
@@ -2841,6 +2845,38 @@ func _open_file(path: String) -> void:
 			_show_report()
 		elif zones.size() > 1:
 			_open_zones()
+
+
+## Выгрузка «Для Годота» (ZIP или папка): сцена редактора лежит в scene.myrza.json,
+## а в старых выгрузках есть только objects.json.
+func _godot_scene_in_zip(path: String) -> String:
+	var best: Array = []
+	for e in GameAssets.zip_entries(path):
+		var inner: String = str(e[6]).replace("\\", "/").get_file()
+		if inner == "scene.myrza.json":
+			best = e
+			break
+		if inner == "objects.json" and best.is_empty():
+			best = e
+	if best.is_empty():
+		return ""
+	return GameAssets.zip_read(best).get_string_from_utf8()
+
+
+## Если это objects.json из выгрузки для Годота, превращает в сцену редактора.
+func _godot_to_scene(content: String, folder: String) -> String:
+	var data = JSON.parse_string(content)
+	if not (data is Dictionary) or not data.has("chunk_size") or not data.has("objects"):
+		return content
+	var list: Array = []
+	for row in data.objects:
+		var c := {"model": int(row.get("model", -1)), "pos": row.pos, "rot": row.rot, "src": -1}
+		if row.get("scale", 1.0) != 1.0:
+			c["scale"] = row.scale
+		if c.model < 0 and str(row.get("file", "")) != "":
+			c["glb"] = folder.path_join(row.file)
+		list.append(c)
+	return JSON.stringify({"kind": "pwn", "text": "", "objects": list, "path": "", "dirty": true, "slot": ""})
 
 
 ## Распаковывает архив в память приложения и загружает из него карту или модели.
@@ -4092,6 +4128,7 @@ func _export_godot(folder: String) -> void:
 	for k in names.size():
 		map_text += '\n[node name="%s" parent="." instance=ExtResource("%d")]\n' % [names[k], k + 1]
 	_write_text(folder + "/map.tscn", map_text)
+	_write_text(folder + "/scene.myrza.json", _scene_json())   # чтобы открыть обратно в Myrza Build
 	_write_text(folder + "/objects.json", JSON.stringify({"coordinates": "GTA: x, y, z (z вверх), углы в градусах",
 		"chunk_size": CHUNK, "objects": list}, "\t"))
 	exporting = false
