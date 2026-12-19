@@ -103,6 +103,109 @@ func _run() -> void:
 		var g: float = main._ground_at(p.x, p.z, p.y + 3.0, {})
 		ground_worst = maxf(ground_worst, absf(g - p.y))
 	check("matches app ground sampler", ground_worst < 0.05, "%.4f" % ground_worst)
+	# --- выгрузка ---
+	var files: Dictionary = await main._trace_export_build(1.0, 30.0, false)
+	for name in ["trace_points.csv", "trace_points.json", "terrain_strip.csv", "terrain_strip.glb", "meta.json", "A_B.json", "report.txt", "README_AXES.md", "trace.json"]:
+		check("export has " + name, files.has(name) and files[name].size() > 20)
+	var lines: PackedStringArray = files["trace_points.csv"].get_string_from_utf8().strip_edges().split("\n")
+	check("csv rows ~1 m", lines.size() > 280 and lines.size() < 330, str(lines.size()))
+	var first := lines[1].split(",")
+	var last := lines[lines.size() - 1].split(",")
+	check("csv starts at 0 m", float(first[0]) < 0.01 and float(first[1]) < 0.01)
+	check("csv end = report length", absf(float(last[0]) - main.trace_report.length) < 0.5, "%s vs %.2f" % [last[0], main.trace_report.length])
+	# высота земли под дорогой: трава на 0.4 м ниже дороги
+	var gdiff := 0.0
+	var roadok := 0
+	var grows := 0
+	for k in range(1, lines.size()):
+		var c := lines[k].split(",")
+		if c[5] != "" and c[6] != "":
+			gdiff = maxf(gdiff, absf(float(c[5]) - float(c[6]) - 0.4))
+			grows += 1
+		if c[7] == "1":
+			roadok += 1
+	check("ground_z is grass under road (-0.4 m)", grows > 250 and gdiff < 0.16, "rows %d worst %.3f" % [grows, gdiff])
+	check("on_road flag", roadok > 250, str(roadok))
+	# координаты игры: x = x, y = -z, z = высота
+	var ga: Vector3 = Vector3(float(first[2]), float(first[3]), float(first[4]))
+	check("A in game axes", absf(ga.x - a.x) < 0.01 and absf(ga.y + a.z) < 0.01 and absf(ga.z - main.trace_path[0].y) < 0.01)
+	var ab = JSON.parse_string(files["A_B.json"].get_string_from_utf8())
+	var meta = JSON.parse_string(files["meta.json"].get_string_from_utf8())
+	# rot из meta ставит +Y модели вдоль А->Б
+	var rot := Vector3(meta.rot[0], meta.rot[1], meta.rot[2])
+	var forward: Vector3 = main._basis(rot) * Vector3(0, 0, -1)   # +Y игры = -Z Godot
+	var chord := Vector3(main.trace_path.back().x - main.trace_path[0].x, 0, main.trace_path.back().z - main.trace_path[0].z).normalized()
+	check("meta rot aims model +Y from A to B", forward.dot(chord) > 0.9999, str(forward.dot(chord)))
+	check("meta pos = A", absf(meta.pos[0] - a.x) < 0.01 and absf(meta.pos[2] - main.trace_path[0].y) < 0.01 and meta.single == true)
+	var azi: float = ab.azimuth_a_to_b_deg
+	var want_az := fposmod(rad_to_deg(atan2(chord.x, -chord.z)), 360.0)
+	check("azimuth A->B", absf(azi - want_az) < 0.01, "%.2f vs %.2f" % [azi, want_az])
+	# локальная система: конец Б лежит на оси +Y, x около нуля
+	var llast := lines[lines.size() - 1].split(",")
+	check("local frame: B on +Y axis", absf(float(llast[11])) < 0.05 and absf(float(llast[12]) - ab.chord_m) < 0.05, "%s %s vs %.2f" % [llast[11], llast[12], ab.chord_m])
+	var strip_lines: PackedStringArray = files["terrain_strip.csv"].get_string_from_utf8().strip_edges().split("\n")
+	check("strip rows", strip_lines.size() > 300 * 31 - 400, str(strip_lines.size()))
+	# в полосе земля на 0.4 ниже верха там, где верх - дорога
+	var near := 0
+	var near_bad := 0
+	for k in range(1, strip_lines.size()):
+		var c := strip_lines[k].split(",")
+		if absf(float(c[1])) < 2.5 and c[5] != "" and c[6] != "":
+			near += 1
+			if absf(float(c[6]) - float(c[5]) - 0.4) > 0.15:
+				near_bad += 1
+	check("strip: surface - ground = 0.4 under road", near > 1000 and near_bad < near * 0.02, "%d bad of %d" % [near_bad, near])
+	# --- предпросмотр замены ---
+	var meta2 = meta
+	var world_basis: Basis = main._basis(Vector3(meta2.rot[0], meta2.rot[1], meta2.rot[2]))
+	var holder_xf := Transform3D(world_basis, main._to_godot(Vector3(meta2.pos[0], meta2.pos[1], meta2.pos[2])))
+	for variant in ["follows_ground", "flat"]:
+		var tool := SurfaceTool.new()
+		tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var prev = null
+		for k in range(1, lines.size()):
+			var c := lines[k].split(",")
+			var p := Vector3(float(c[2]), c[6].to_float(), -float(c[3]))   # мир Godot, высота земли
+			if variant == "flat":
+				p.y = a.y
+			var idx := k - 1
+			var right: Vector3 = Vector3.ZERO
+			var c2 := lines[mini(k + 1, lines.size() - 1)].split(",")
+			var d := Vector3(float(c2[2]) - float(c[2]), 0, -(float(c2[3]) - float(c[3])))
+			if d.length() < 0.01:
+				d = Vector3(1, 0, 0)
+			right = Vector3(-d.z, 0, d.x).normalized() * 4.0
+			var left_v := holder_xf.affine_inverse() * (p - right)
+			var right_v := holder_xf.affine_inverse() * (p + right)
+			if prev != null:
+				for v in [prev[0], prev[1], left_v, prev[1], right_v, left_v]:
+					tool.add_vertex(v)
+			prev = [left_v, right_v]
+		tool.generate_normals()
+		var mn := MeshInstance3D.new()
+		mn.mesh = tool.commit()
+		var holder := Node3D.new()
+		holder.add_child(mn)
+		main.add_child(holder)
+		var doc := GLTFDocument.new()
+		var gs := GLTFState.new()
+		doc.append_from_scene(holder, gs)
+		var gpath := "user://prev_%s.glb" % variant
+		doc.write_to_filesystem(gs, gpath)
+		holder.queue_free()
+		main._trace_preview(gpath, meta2)
+		var st: Dictionary = main.preview_stats
+		print("PREVIEW ", variant, " ", st)
+		if variant == "follows_ground":
+			check("preview: model on ground has no problems", st.cells > 1000 and st.hang < st.cells * 0.03 and st.under < st.cells * 0.05, str(st))
+		else:
+			check("preview: flat road over hills hangs and sinks", st.hang > st.cells * 0.15 and st.under > st.cells * 0.15 and st.worst_hang > 2.0 and st.worst_under < -2.0, str(st))
+		main._trace_preview_clear()
+	main.trace_export_files = files
+	main._trace_export_write("user://trace_export_test.zip")
+	var zr := ZIPReader.new()
+	check("zip written", zr.open("user://trace_export_test.zip") == OK and zr.get_files().size() >= 9, str(zr.get_files().size()))
+	zr.close()
 	print(main._trace_text())
 	# редактирование: вставка отметки в середину, сдвиг, удаление
 	var before_len: float = main.trace_report.length

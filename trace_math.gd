@@ -484,16 +484,12 @@ static func report(path: Array, anchors: Array, modes: Array) -> Dictionary:
 	r.start_y = (path[0] as Vector3).y
 	r.end_y = (path.back() as Vector3).y
 	r.turns = turns(path)
-	# Уклон считаем на отрезках в 10 м, а не между соседними точками: так нет выбросов от мелких неровностей.
-	var cum := cumulative(path)
-	var heights := smooth_heights(path)
-	var j := 0
-	for i in path.size():
-		while j < path.size() - 1 and cum[j] - cum[i] < 10.0:
-			j += 1
-		var run_flat := flat_dist(path[i], path[j])
-		if cum[j] - cum[i] >= 9.0 and run_flat > 1.0:
-			r.max_slope = maxf(r.max_slope, absf(heights[j] - heights[i]) / run_flat * 100.0)
+	# Уклон по окнам 10 и 20 м (так же, как в таблице выгрузки), а не между соседними точками.
+	r["max_slope20"] = 0.0
+	for v in slope_series(path, 10.0):
+		r.max_slope = maxf(r.max_slope, absf(v))
+	for v in slope_series(path, 20.0):
+		r.max_slope20 = maxf(r.max_slope20, absf(v))
 	for k in range(1, anchors.size()):
 		var seg: Array = path.slice(anchors[k - 1], anchors[k] + 1)
 		var len3 := length_3d(seg)
@@ -521,7 +517,7 @@ static func report_text(r: Dictionary, names: Array) -> String:
 	t += "Поворотов (от %d°): %d\n" % [int(TURN_MIN_DEG), r.turns.size()]
 	t += "\nВысота: старт %.1f м, финиш %.1f м, самая низкая %.1f м, самая высокая %.1f м\n" % [r.start_y, r.end_y, r.min, r.max]
 	t += "Перепад (макс - мин): %.1f м, подъём всего: %.1f м, спуск всего: %.1f м\n" % [r.max - r.min, r.up, r.down]
-	t += "Самый крутой уклон: %.1f%%\n" % r.max_slope
+	t += "Самый крутой уклон: %.1f%% (окно 10 м), %.1f%% (окно 20 м)\n" % [r.max_slope, r.get("max_slope20", 0.0)]
 	if r.turns.size() > 0:
 		t += "\nПовороты:\n"
 		for k in r.turns.size():
@@ -582,3 +578,186 @@ static func to_json(anchors: Array, modes: Array, path: Array, r: Dictionary, na
 		line.append([snappedf(p.x, 0.01), snappedf(p.y, 0.01), snappedf(p.z, 0.01)])
 	return JSON.stringify({"myrza_trace": 1, "coordinates": "Godot: x, y(вверх), z. GTA: x, -z, y",
 		"anchors": a, "modes": modes, "path": line, "report": r, "names": names}, "\t")
+
+
+# ---------- выгрузка: таблица, A и Б, meta.json, оси ----------
+
+static func gta(p: Vector3) -> Vector3:
+	return Vector3(p.x, -p.z, p.y)
+
+
+## Азимут по компасу (0 - север, 90 - восток, по часовой) от a к b, оси Godot.
+static func azimuth(a: Vector3, b: Vector3) -> float:
+	return fposmod(rad_to_deg(atan2(b.x - a.x, -(b.z - a.z))), 360.0)
+
+
+## Угол rot.z объекта GTA/приложения (против часовой, градусы), при котором локальный +Y
+## модели смотрит от a к b. rot.z = -азимут.
+static func rot_z(a: Vector3, b: Vector3) -> float:
+	return wrapf(-azimuth(a, b), -180.0, 180.0)
+
+
+## Координаты точки в системе объекта: начало в a, +Y вдоль направления rz, z - высота над a.
+static func local_of(p: Vector3, a: Vector3, rz_deg: float) -> Vector3:
+	var d := gta(p) - gta(a)
+	var c := cos(deg_to_rad(rz_deg))
+	var s := sin(deg_to_rad(rz_deg))
+	return Vector3(d.x * c + d.y * s, -d.x * s + d.y * c, d.z)
+
+
+## Уклон в процентах по окну window метров (центральная разность по длине вдоль плана).
+static func slope_series(path: Array, window: float) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	var cum := PackedFloat32Array()
+	var s := 0.0
+	for i in path.size():
+		if i > 0:
+			s += flat_dist(path[i], path[i - 1])
+		cum.append(s)
+	var heights := smooth_heights(path)
+	var lo := 0
+	var hi := 0
+	for i in path.size():
+		while lo < i and cum[i] - cum[lo] > window * 0.5:
+			lo += 1
+		hi = maxi(hi, i)
+		while hi < path.size() - 1 and cum[hi] - cum[i] < window * 0.5:
+			hi += 1
+		var run := cum[hi] - cum[lo]
+		out.append((heights[hi] - heights[lo]) / run * 100.0 if run > window * 0.4 else 0.0)
+	return out
+
+
+## Точки через равные шаги вдоль пути (по горизонтали); у каждой - накопленные длины.
+## Возвращает [{"p": Vector3, "flat": float, "surf": float}].
+static func stations(path: Array, step: float) -> Array:
+	var out: Array = []
+	if path.is_empty():
+		return out
+	var flat := 0.0
+	var surf := 0.0
+	var next := 0.0
+	out.append({"p": path[0], "flat": 0.0, "surf": 0.0})
+	next = step
+	for i in range(1, path.size()):
+		var a: Vector3 = path[i - 1]
+		var b: Vector3 = path[i]
+		var seg_f := flat_dist(a, b)
+		var seg_s := a.distance_to(b)
+		while seg_f > 0.0 and flat + seg_f >= next - 0.0001:
+			var t := (next - flat) / seg_f
+			out.append({"p": a.lerp(b, t), "flat": next, "surf": surf + seg_s * t})
+			next += step
+		flat += seg_f
+		surf += seg_s
+	var last: Vector3 = path.back()
+	if flat - (next - step) > 0.05:
+		out.append({"p": last, "flat": flat, "surf": surf})
+	return out
+
+
+static func num(v: float, digits := 3) -> String:
+	if is_nan(v):
+		return ""
+	return String.num(v, digits)
+
+
+## Нормаль вправо по ходу (в плане, оси Godot) для точки i.
+static func right_of(points: Array, i: int) -> Vector3:
+	var a: Vector3 = points[maxi(i - 1, 0)]
+	var b: Vector3 = points[mini(i + 1, points.size() - 1)]
+	var d := Vector3(b.x - a.x, 0.0, b.z - a.z)
+	if d.length() < 0.0001:
+		return Vector3(1, 0, 0)
+	d = d.normalized()
+	return Vector3(-d.z, 0.0, d.x)
+
+
+## Вставляет пропущенные (NaN) высоты линейно между соседями, по краям берёт ближайшую.
+## Возвращает true для заполненных.
+static func fill_gaps(values: PackedFloat32Array) -> PackedByteArray:
+	var filled := PackedByteArray()
+	filled.resize(values.size())
+	var n := values.size()
+	var i := 0
+	while i < n:
+		if not is_nan(values[i]):
+			i += 1
+			continue
+		var j := i
+		while j < n and is_nan(values[j]):
+			j += 1
+		var left := values[i - 1] if i > 0 else NAN
+		var right := values[j] if j < n else NAN
+		for k in range(i, j):
+			if is_nan(left) and is_nan(right):
+				pass
+			elif is_nan(left):
+				values[k] = right
+			elif is_nan(right):
+				values[k] = left
+			else:
+				values[k] = lerpf(left, right, float(k - i + 1) / float(j - i + 1))
+			filled[k] = 1
+		i = j
+	return filled
+
+
+static func readme() -> String:
+	return """Myrza Build: выгрузка трассы. Оси, единицы и что лежит в архиве.
+
+ОСИ (координаты игры GTA / CRMP / SAMP, как в .pwn)
+  x - на восток (вправо на карте сверху)
+  y - на север (вверх на карте сверху)
+  z - ВВЕРХ, высота в метрах над нулевым уровнем карты
+  Единицы: метры. Всё в таблицах и meta.json - в этих осях.
+  Азимут - как на компасе: 0 = север, 90 = восток, 180 = юг, 270 = запад, по часовой.
+
+УГЛЫ ОБЪЕКТА (rot в meta.json и в карте)
+  rot = [rx, ry, rz] в градусах.
+  rz - поворот вокруг вертикали ПРОТИВ часовой стрелки, если смотреть сверху.
+  Связь с азимутом: rz = -азимут. Объект с rz = 0 своей осью +Y смотрит на север.
+  Если модель сделана так, что дорога идёт вдоль её оси +Y (в Blender: "вперёд"), то
+  при rz из meta.json её +Y смотрит от точки А к точке Б (по прямой между отметками).
+pos = [x, y, z] - где в мире стоит НАЧАЛО модели (локальная точка 0,0,0).
+  pos.z - высота начала модели. В meta.json это высота поверхности дороги в точке А.
+  То есть: верх дороги в модели нужно делать на уровне z = 0, начало модели - в точке А.
+
+ФАЙЛЫ
+  trace_points.csv / trace_points.json - точки трассы через равные шаги:
+    dist_surface_m - расстояние от А по поверхности (по 3D-ломаной)
+    dist_flat_m    - расстояние от А по горизонтали (сверху)
+    x, y, z        - координаты игры; z - высота линии (дорога, а где дороги нет - земля)
+    road_z         - высота поверхности дороги (пусто, если дороги под точкой нет)
+    ground_z       - высота земли БЕЗ дороги (то, на что дорога должна лечь)
+    on_road        - 1, если под точкой найдена дорожная поверхность
+    slope10_pct, slope20_pct - уклон в процентах по окну 10 и 20 м вокруг точки
+    azimuth_deg    - направление движения в точке
+    local_x, local_y, local_z - те же точки в системе объекта: начало в А, +Y вдоль
+                     направления из meta.json, z - над точкой А. Рисуйте дорогу прямо по ним.
+  terrain_strip.csv - сетка рельефа вдоль трассы: s - расстояние от А, t - смещение вбок
+    (плюс вправо по ходу), x, y, z - координаты игры, ground_z - земля без дороги,
+    surface_z - верхняя поверхность (дорога, если есть), filled=1 - значение достроено
+    (под дорогой земли в карте нет, взято по соседним точкам).
+  terrain_strip.glb - та же полоса рельефа моделью: узлы "ground" (земля) и "surface"
+    (верхняя поверхность). Внутри glTF ось Y вверх; Blender при импорте даёт координаты
+    как в игре (x восток, y север, z вверх), ничего вращать не нужно.
+  meta.json - для замены: положите свой model.glb рядом, упакуйте в ZIP и в приложении
+    «Объект > Заменить выбранное обновлённым» (ничего не выделяя) - модель встанет в точку А.
+  report.txt - отчёт: длины, повороты, перепады, уклоны, участки.
+  A_B.json - координаты А и Б, азимуты, rot.z.
+  top_view.png - вид строго сверху без перспективы, масштабная линейка и стрелка севера.
+  profile.png - профиль высот, подписанные оси в метрах.
+
+КАК СЧИТАЕТСЯ
+  Длина по поверхности - сумма длин 3D-отрезков между точками (шаг ~1 м).
+  Длина по горизонтали - то же, но без высоты (как по карте сверху).
+  Уклон - разность высот на окне 10 м (и 20 м), делённая на длину окна по горизонтали;
+  высоты предварительно сглажены по 3 соседним точкам. Самый крутой уклон в отчёте -
+  максимум по этим окнам. Подъём и спуск суммируются с фильтром колебаний меньше 8 см.
+  Высота линии берётся с дороги: треугольники с дорожной текстурой (road, asph... и те,
+  на которые вы нажимали) или модели отмеченных точек. Где дороги нет - с земли.
+  Земля (ground_z) - всё остальное, кроме найденной дороги. Если у карты дорога и земля
+  в одной текстуре, эти две высоты совпадут.
+  Приложение ничего не меняет в карте: это только измерение и отметка.
+"""

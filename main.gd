@@ -2218,6 +2218,13 @@ func _replace_from_file(path: String) -> void:
 	if glb == "":
 		_say("В файле нет GLB-модели")
 		return
+	if meta.has("trace") and picked.is_empty():
+		_trace_preview(glb, meta)
+		return
+	_replace_with(glb, meta)
+
+
+func _replace_with(glb: String, meta: Dictionary) -> void:
 	# Такие же объекты на карте (все ворота, все заборы...): спрашиваем, менять ли и их.
 	var twins: Array = []
 	if picked.size() == 1 and meta.get("single", true):
@@ -5954,7 +5961,13 @@ func _build_trace_ui(layer: CanvasLayer) -> void:
 	_button(row3, "Сохранить", _trace_save)
 	_button(row3, "Открыть", _trace_open)
 	_button(row3, "Выход", _toggle_trace)
+	var row4 := HBoxContainer.new()
+	col.add_child(row4)
+	_button(row4, "Выгрузка ZIP", _trace_export_open)
+	_button(row4, "Снимок сверху", _trace_shot_top)
+	_button(row4, "Профиль", _trace_shot_profile)
 	layer.add_child(trace_bar)
+	_build_trace_export_ui(layer)
 	_trace_set_edit("end")
 
 	trace_report_dialog.title = "Отчёт по трассе"
@@ -6304,7 +6317,7 @@ func _trace_leg(a: Vector3, b: Vector3) -> Dictionary:
 				line = TraceMath.centerline(a, found, b)
 			else:
 				mode = "по прямой"
-	var shaped: Array = TraceMath.smooth(line, 2 if not from_surface else 3) if line.size() > 2 else line
+	var shaped: Array = TraceMath.smooth(line, 2 if not from_surface else 4) if line.size() > 2 else line
 	var step := maxf(1.0, TraceMath.length_flat(shaped) / 4000.0)
 	var samples := TraceMath.resample(shaped, step)
 	var sampler := _trace_sampler(around, boxes)
@@ -6415,13 +6428,16 @@ func _trace_raster_route(a: Vector3, b: Vector3, around: Array, lo: Vector2, hi:
 	var poly: Array = []
 	for ci in cells:
 		poly.append(Vector3(lo.x + (ci % w + 0.5) * cell, level[ci], lo.y + (ci / w + 0.5) * cell))
-	poly = TraceMath.simplify(poly, cell * 0.6)
-	var out: Array = []
-	if TraceMath.flat_dist(a, poly[0]) > cell * 1.2:
-		out.append(a)
-	out.append_array(poly)
-	if TraceMath.flat_dist(b, out.back()) > cell * 1.2:
-		out.append(b)
+	poly = TraceMath.simplify(poly, cell * 0.9)
+	# Начало и конец точно в отметках: ближайшие к ним клетки отбрасываем.
+	var out: Array = [a]
+	for pt in poly:
+		if out.size() == 1 and TraceMath.flat_dist(pt, a) < cell * 1.5:
+			continue
+		out.append(pt)
+	while out.size() > 1 and TraceMath.flat_dist(out.back(), b) < cell * 1.5:
+		out.pop_back()
+	out.append(b)
 	if out.size() < 2:
 		return null
 	return out
@@ -6844,3 +6860,754 @@ func _trace_shot() -> void:
 	_ask_file(true, ["png"], func(path: String):
 		var error := image.save_png(path)
 		_say(("Скриншот сохранён: " + path) if error == OK else "Не удалось сохранить скриншот"), "trace.png")
+
+
+# ---------- выгрузка трассы: таблицы, полоса рельефа, meta.json, снимки ----------
+
+var trace_export_dialog := ConfirmationDialog.new()
+var trace_export_step := OptionButton.new()
+var trace_export_width := SpinBox.new()
+var trace_export_files: Dictionary = {}
+var trace_overlay := Control.new()
+var trace_overlay_text := ""
+var trace_busy := false
+
+
+func _build_trace_export_ui(layer: CanvasLayer) -> void:
+	trace_export_dialog.title = "Выгрузка трассы (ZIP)"
+	trace_export_dialog.ok_button_text = "Выгрузить"
+	var col := VBoxContainer.new()
+	var l1 := Label.new()
+	l1.text = "Шаг точек в таблице:"
+	col.add_child(l1)
+	trace_export_step.add_item("каждый 1 м")
+	trace_export_step.add_item("каждые 2 м")
+	col.add_child(trace_export_step)
+	var l2 := Label.new()
+	l2.text = "Ширина полосы рельефа вдоль трассы, м:"
+	col.add_child(l2)
+	trace_export_width.min_value = 10
+	trace_export_width.max_value = 100
+	trace_export_width.step = 2
+	trace_export_width.value = 40
+	col.add_child(trace_export_width)
+	var l3 := Label.new()
+	l3.text = "В ZIP: таблица точек (CSV, JSON), А и Б с азимутом, meta.json, полоса рельефа (GLB, CSV), отчёт, README с осями, снимок сверху и профиль высот."
+	l3.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l3.custom_minimum_size = Vector2(420, 0)
+	col.add_child(l3)
+	trace_export_dialog.add_child(col)
+	trace_export_dialog.confirmed.connect(_trace_export_run)
+	ui.add_child(trace_export_dialog)
+	trace_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	trace_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	trace_overlay.visible = false
+	trace_overlay.draw.connect(_trace_draw_overlay)
+	layer.add_child(trace_overlay)
+	_build_trace_preview_ui()
+
+
+func _trace_export_open() -> void:
+	if trace_report.is_empty():
+		_say("Сначала проложите трассу: нужны две отметки")
+		return
+	touches.clear()
+	trace_export_dialog.popup_centered()
+
+
+## А и Б: координаты игры, азимут, rot.z для замены.
+func _trace_ab() -> Dictionary:
+	var a: Vector3 = trace_path[0]
+	var b: Vector3 = trace_path.back()
+	var cum := TraceMath.cumulative(trace_path)
+	var ahead: Vector3 = trace_path[mini(trace_path.size() - 1, _trace_index_at(cum, 20.0))]
+	var behind: Vector3 = trace_path[maxi(0, _trace_index_at(cum, cum[cum.size() - 1] - 20.0))]
+	var ga := TraceMath.gta(a)
+	var gb := TraceMath.gta(b)
+	return {"a": [ga.x, ga.y, ga.z], "b": [gb.x, gb.y, gb.z],
+		"azimuth_a_to_b_deg": TraceMath.azimuth(a, b), "start_heading_deg": TraceMath.azimuth(a, ahead),
+		"end_heading_deg": TraceMath.azimuth(behind, b), "rot_z_deg": TraceMath.rot_z(a, b),
+		"chord_m": TraceMath.flat_dist(a, b), "dz_m": b.y - a.y, "gta_axes": "x восток, y север, z вверх; азимут 0=север по часовой"}
+
+
+func _trace_index_at(cum: PackedFloat32Array, dist: float) -> int:
+	for i in cum.size():
+		if cum[i] >= dist:
+			return i
+	return cum.size() - 1
+
+
+## Дороги и земля под путём отдельно: быстрый поиск высоты по поверхностям.
+func _trace_sampler2(lo: Vector2, hi: Vector2) -> Dictionary:
+	var cell := 16.0
+	var grid := {}
+	var meshes := {}
+	var boxes := {}
+	for i in nodes.size():
+		var node: Node3D = nodes[i]
+		if not node.visible:
+			continue
+		var wb: AABB = node.global_transform * _bounds(node)
+		if wb.end.x < lo.x or wb.position.x > hi.x or wb.end.z < lo.y or wb.position.z > hi.y:
+			continue
+		var whole_road: bool = i < objects.size() and objects[i].model >= 0 and trace_models.has(objects[i].model)
+		var parts: Array = []
+		for mi in _meshes_of(node):
+			if mi.has_meta("placeholder") or mi.mesh == null:
+				continue
+			var tris := _trace_surface_tris(mi.mesh)
+			var inverse: Transform3D = mi.global_transform.affine_inverse()
+			for si in tris.size():
+				if tris[si] == null:
+					continue
+				var road := whole_road or _trace_is_road_key(_mat_key(mi.mesh.surface_get_material(si)))
+				parts.append([inverse, mi.global_transform, tris[si], road])
+		if parts.is_empty():
+			continue
+		meshes[i] = parts
+		boxes[i] = wb
+		for cx in range(int(floor(wb.position.x / cell)), int(floor(wb.end.x / cell)) + 1):
+			for cz in range(int(floor(wb.position.z / cell)), int(floor(wb.end.z / cell)) + 1):
+				var key := Vector2i(cx, cz)
+				if not grid.has(key):
+					grid[key] = []
+				grid[key].append(i)
+	return {"cell": cell, "grid": grid, "meshes": meshes, "boxes": boxes}
+
+
+## kind: 0 любая поверхность, 1 только земля (без дороги), 2 только дорога. NAN, если нет.
+func _trace_h2(s: Dictionary, x: float, z: float, from_y: float, kind: int) -> float:
+	var key := Vector2i(int(floor(x / s.cell)), int(floor(z / s.cell)))
+	if not s.grid.has(key):
+		return NAN
+	var best := -INF
+	var origin := Vector3(x, from_y, z)
+	for i in s.grid[key]:
+		var wb: AABB = s.boxes[i]
+		if x < wb.position.x or x > wb.end.x or z < wb.position.z or z > wb.end.z or wb.position.y > from_y:
+			continue
+		for part in s.meshes[i]:
+			if kind == 1 and part[3]:
+				continue
+			if kind == 2 and not part[3]:
+				continue
+			var inverse: Transform3D = part[0]
+			var found: Dictionary = (part[2] as TriangleMesh).intersect_ray(inverse * origin, (inverse.basis * Vector3.DOWN).normalized())
+			if found.is_empty():
+				continue
+			var world: Transform3D = part[1]
+			var yy: float = (world * (found.position as Vector3)).y
+			if yy <= from_y + 0.001:
+				best = maxf(best, yy)
+	return best if best > -INF else NAN
+
+
+func _trace_bounds2() -> Array:
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for p in trace_path:
+		lo = Vector2(minf(lo.x, p.x), minf(lo.y, p.z))
+		hi = Vector2(maxf(hi.x, p.x), maxf(hi.y, p.z))
+	return [lo, hi]
+
+
+func _trace_export_run() -> void:
+	if trace_busy:
+		return
+	trace_busy = true
+	_say("Готовлю выгрузку трассы...")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var step := 1.0 if trace_export_step.selected == 0 else 2.0
+	var files := await _trace_export_build(step, trace_export_width.value, true)
+	trace_busy = false
+	if files.is_empty():
+		return
+	trace_export_files = files
+	_ask_file(true, ["zip"], _trace_export_write, "trace_export.zip")
+
+
+## Собирает все файлы выгрузки: имя -> байты. images=false пропускает снимки (для проверок без экрана).
+func _trace_export_build(step: float, width: float, images: bool) -> Dictionary:
+	if trace_path.size() < 2:
+		return {}
+	var box := _trace_bounds2()
+	var pad := width * 0.5 + 24.0
+	var sampler := _trace_sampler2(box[0] - Vector2(pad, pad), box[1] + Vector2(pad, pad))
+	var ab := _trace_ab()
+	var a: Vector3 = trace_path[0]
+	var b: Vector3 = trace_path.back()
+	var rz: float = ab.rot_z_deg
+	var stations := TraceMath.stations(trace_path, step)
+	var cum := TraceMath.cumulative(trace_path)
+	var flat_cum := PackedFloat32Array()
+	var run := 0.0
+	for i in trace_path.size():
+		if i > 0:
+			run += TraceMath.flat_dist(trace_path[i], trace_path[i - 1])
+		flat_cum.append(run)
+	var slope10 := TraceMath.slope_series(trace_path, 10.0)
+	var slope20 := TraceMath.slope_series(trace_path, 20.0)
+	var rows: Array = []
+	var station_points: Array = []
+	for st in stations:
+		station_points.append(st.p)
+	var csv := "dist_surface_m,dist_flat_m,x,y,z,road_z,ground_z,on_road,slope10_pct,slope20_pct,azimuth_deg,local_x,local_y,local_z\n"
+	var json_rows: Array = []
+	var misses := 0
+	for k in stations.size():
+		var st: Dictionary = stations[k]
+		var p: Vector3 = st.p
+		var road := _trace_h2(sampler, p.x, p.z, p.y + 0.6, 2)
+		var ground := _trace_h2(sampler, p.x, p.z, p.y + 2.5, 1)
+		if is_nan(ground):
+			misses += 1
+		var at := 0
+		var lo_i := 0
+		var hi_i := flat_cum.size() - 1
+		while lo_i < hi_i:
+			var mid: int = (lo_i + hi_i) / 2
+			if flat_cum[mid] < st.flat:
+				lo_i = mid + 1
+			else:
+				hi_i = mid
+		at = lo_i
+		var look: Vector3 = station_points[mini(k + 1, station_points.size() - 1)]
+		var back: Vector3 = station_points[maxi(k - 1, 0)]
+		var heading := TraceMath.azimuth(back, look) if back.distance_to(look) > 0.01 else 0.0
+		var g := TraceMath.gta(p)
+		var local := TraceMath.local_of(p, a, rz)
+		local.z = p.y - a.y
+		var row := {"dist_surface_m": st.surf, "dist_flat_m": st.flat, "x": g.x, "y": g.y, "z": g.z, "road_z": road, "ground_z": ground,
+			"on_road": 0 if is_nan(road) else 1, "slope10_pct": slope10[at], "slope20_pct": slope20[at], "azimuth_deg": heading,
+			"local_x": local.x, "local_y": local.y, "local_z": local.z}
+		rows.append(row)
+		csv += "%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%s\n" % [TraceMath.num(st.surf, 2), TraceMath.num(st.flat, 2), TraceMath.num(g.x, 2), TraceMath.num(g.y, 2), TraceMath.num(g.z, 3),
+			TraceMath.num(road, 3), TraceMath.num(ground, 3), row.on_road, TraceMath.num(slope10[at], 2), TraceMath.num(slope20[at], 2), TraceMath.num(heading, 1),
+			TraceMath.num(local.x, 3), TraceMath.num(local.y, 3), TraceMath.num(local.z, 3)]
+		var jr := {}
+		for key in row:
+			jr[key] = null if (row[key] is float and is_nan(row[key])) else row[key]
+		json_rows.append(jr)
+	var files := {}
+	files["trace_points.csv"] = csv.to_utf8_buffer()
+	files["trace_points.json"] = JSON.stringify({"coordinates": "игра: x восток, y север, z вверх, метры", "step_m": step, "points": json_rows}, "\t").to_utf8_buffer()
+	var strip := _trace_strip(sampler, stations, width, step)
+	files["terrain_strip.csv"] = strip.csv.to_utf8_buffer()
+	if strip.has("glb"):
+		files["terrain_strip.glb"] = strip.glb
+	var meta := {"myrza_object": 1, "single": true, "count": 1, "model": -1,
+		"pos": ab.a, "rot": [0.0, 0.0, rz], "scale": 1.0,
+		"trace": {"a": ab.a, "b": ab.b, "azimuth_a_to_b_deg": ab.azimuth_a_to_b_deg, "length_surface_m": trace_report.length,
+			"length_flat_m": trace_report.flat, "road_axis_in_model": "+Y",
+			"origin": "начало модели (0,0,0) = точка А; pos.z = высота поверхности дороги в А, верх дороги в модели делайте на z = 0",
+			"rot_z_meaning": "поворот против часовой сверху, градусы; rot.z = -азимут; +Y модели смотрит от А к Б"}}
+	files["meta.json"] = JSON.stringify(meta, "\t").to_utf8_buffer()
+	files["A_B.json"] = JSON.stringify(ab, "\t").to_utf8_buffer()
+	var text := _trace_text() + "\n" + _trace_how_text(ab)
+	files["report.txt"] = text.to_utf8_buffer()
+	files["README_AXES.md"] = TraceMath.readme().to_utf8_buffer()
+	files["trace.json"] = TraceMath.to_json(trace_pts, trace_legs.map(func(leg): return leg.mode), trace_path, trace_report, _trace_names()).to_utf8_buffer()
+	if misses > 0:
+		files["WARNING.txt"] = ("Для %d точек из %d не найдена земля без дороги (ground_z пусто). Модели рядом могли не загрузиться: приблизьтесь к трассе, подождите и выгрузите заново." % [misses, stations.size()]).to_utf8_buffer()
+	if images and DisplayServer.get_name() != "headless":
+		var top := await _trace_capture_top()
+		if top:
+			files["top_view.png"] = top.save_png_to_buffer()
+		var prof := await _trace_render_profile(rows, ab)
+		if prof:
+			files["profile.png"] = prof.save_png_to_buffer()
+	return files
+
+
+## Полоса рельефа: сетка вдоль трассы и поперёк (шаг поперёк 1 м), земля и верхняя поверхность.
+func _trace_strip(sampler: Dictionary, stations: Array, width: float, step: float) -> Dictionary:
+	var half := int(round(width * 0.5))
+	var cols := half * 2 + 1
+	var csv := "s_m,t_m,x,y,z,ground_z,surface_z,filled\n"
+	var ground_grid: Array = []
+	var surface_grid: Array = []
+	var points: Array = []
+	for st in stations:
+		points.append(st.p)
+	var xz_grid: Array = []
+	var rows := mini(stations.size(), 3000)
+	for k in rows:
+		var st: Dictionary = stations[k]
+		var p: Vector3 = st.p
+		var right := TraceMath.right_of(points, k)
+		var gz := PackedFloat32Array()
+		var sz := PackedFloat32Array()
+		gz.resize(cols)
+		sz.resize(cols)
+		gz.fill(NAN)
+		sz.fill(NAN)
+		var centre_g := _trace_h2(sampler, p.x, p.z, p.y + 2.5, 1)
+		gz[half] = centre_g
+		sz[half] = p.y
+		for dir in [-1, 1]:
+			var prev_g := centre_g if not is_nan(centre_g) else p.y
+			var prev_s := p.y
+			for j in range(1, half + 1):
+				var q := p + right * float(dir * j)
+				var hg := _trace_h2(sampler, q.x, q.z, prev_g + 2.5, 1)
+				if not is_nan(hg):
+					prev_g = hg
+				var hs := _trace_h2(sampler, q.x, q.z, prev_s + 2.5, 0)
+				if not is_nan(hs):
+					prev_s = hs
+				gz[half + dir * j] = hg
+				sz[half + dir * j] = hs
+		var filled := TraceMath.fill_gaps(gz)
+		TraceMath.fill_gaps(sz)
+		ground_grid.append(gz)
+		surface_grid.append(sz)
+		var line_xz: Array = []
+		for j in cols:
+			var offset := float(j - half)
+			var q := p + right * offset
+			line_xz.append(q)
+			var g := TraceMath.gta(Vector3(q.x, gz[j], q.z))
+			csv += "%s,%s,%s,%s,%s,%s,%s,%d\n" % [TraceMath.num(st.flat, 2), TraceMath.num(offset, 1), TraceMath.num(g.x, 2), TraceMath.num(g.y, 2),
+				TraceMath.num(g.z, 3), TraceMath.num(gz[j], 3), TraceMath.num(sz[j], 3), filled[j]]
+		xz_grid.append(line_xz)
+	var out := {"csv": csv}
+	var root := Node3D.new()
+	for layer in [["ground", ground_grid, Color(0.55, 0.45, 0.3)], ["surface", surface_grid, Color(0.5, 0.55, 0.6)]]:
+		var tool := SurfaceTool.new()
+		tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var grid: Array = layer[1]
+		var added := 0
+		for k in range(grid.size() - 1):
+			for j in range(cols - 1):
+				var h00: float = grid[k][j]
+				var h01: float = grid[k][j + 1]
+				var h10: float = grid[k + 1][j]
+				var h11: float = grid[k + 1][j + 1]
+				if is_nan(h00) or is_nan(h01) or is_nan(h10) or is_nan(h11):
+					continue
+				var p00: Vector3 = xz_grid[k][j]
+				var p01: Vector3 = xz_grid[k][j + 1]
+				var p10: Vector3 = xz_grid[k + 1][j]
+				var p11: Vector3 = xz_grid[k + 1][j + 1]
+				var v00 := Vector3(p00.x, h00, p00.z)
+				var v01 := Vector3(p01.x, h01, p01.z)
+				var v10 := Vector3(p10.x, h10, p10.z)
+				var v11 := Vector3(p11.x, h11, p11.z)
+				for v in [v00, v10, v01, v01, v10, v11]:
+					tool.add_vertex(v)
+				added += 1
+		if added == 0:
+			continue
+		tool.generate_normals()
+		var instance := MeshInstance3D.new()
+		instance.name = layer[0]
+		instance.mesh = tool.commit()
+		var m := StandardMaterial3D.new()
+		m.albedo_color = layer[2]
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		instance.mesh.surface_set_material(0, m)
+		root.add_child(instance)
+	if root.get_child_count() > 0:
+		var tmp := "user://trace_strip_tmp.glb"
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		add_child(root)
+		if doc.append_from_scene(root, state) == OK and doc.write_to_filesystem(state, tmp) == OK:
+			out["glb"] = FileAccess.get_file_as_bytes(tmp)
+			DirAccess.remove_absolute(tmp)
+		root.queue_free()
+	else:
+		root.free()
+	return out
+
+
+func _trace_how_text(ab: Dictionary) -> String:
+	var t := "Точки А и Б (координаты игры: x восток, y север, z вверх):\n"
+	t += "А: x %.2f, y %.2f, z %.2f\n" % [ab.a[0], ab.a[1], ab.a[2]]
+	t += "Б: x %.2f, y %.2f, z %.2f\n" % [ab.b[0], ab.b[1], ab.b[2]]
+	t += "Азимут А→Б по прямой: %.1f° (0 север, 90 восток, по часовой), rot.z для объекта: %.1f°\n" % [ab.azimuth_a_to_b_deg, ab.rot_z_deg]
+	t += "Направление в начале: %.1f°, в конце: %.1f°. По прямой А-Б: %.1f м, перепад высоты %+.1f м\n" % [ab.start_heading_deg, ab.end_heading_deg, ab.chord_m, ab.dz_m]
+	t += "\nКак считается: длина показана и по поверхности (3D, шаг ~1 м), и по горизонтали (сверху).\n"
+	t += "Уклон: разность высот на окне 10 м (и 20 м), делённая на длину окна по горизонтали; высоты сглажены по 3 точкам.\n"
+	t += "Самый крутой уклон по окну 10 м: %.1f%%, по окну 20 м: %.1f%%.\n" % [trace_report.max_slope, trace_report.get("max_slope20", 0.0)]
+	t += "Высота линии: с дороги (дорожная текстура или модели отмеченных точек), где дороги нет - с земли. В таблице отдельно road_z и ground_z.\n"
+	return t
+
+
+func _trace_export_write(path: String) -> void:
+	path = _zip_name(path, "trace")
+	var packer := ZIPPacker.new()
+	if packer.open(path) != OK:
+		_say("Не удалось создать файл: " + path)
+		return
+	for name in trace_export_files:
+		packer.start_file(name)
+		packer.write_file(trace_export_files[name])
+		packer.close_file()
+	packer.close()
+	var copy_note := ""
+	var copy_dir := BACKUP_DIR.get_base_dir().path_join("objects")
+	if OS.get_name() == "Android" and DirAccess.make_dir_recursive_absolute(copy_dir) == OK:
+		var copy_path := copy_dir.path_join(path.get_file())
+		if DirAccess.copy_absolute(path, copy_path) == OK:
+			copy_note = "\nКопия: " + copy_path
+	_say("Выгрузка трассы: %s (%d файлов)%s" % [path, trace_export_files.size(), copy_note])
+	trace_export_files = {}
+
+
+func _trace_hide_ui() -> Array:
+	var hidden: Array = []
+	for c in ui.get_children():
+		if c is Control and c.visible:
+			c.visible = false
+			hidden.append(c)
+	for c in trace_layer.get_children():
+		if c is Control and c != ui and c != trace_overlay and c.visible:
+			c.visible = false
+			hidden.append(c)
+	return hidden
+
+
+## Вид строго сверху: без перспективы, север вверху, масштабная линейка и стрелка севера.
+func _trace_capture_top() -> Image:
+	if trace_path.size() < 2:
+		return null
+	var saved := {"target": target, "distance": distance, "yaw": yaw, "pitch": pitch, "projection": camera.projection}
+	var hidden := _trace_hide_ui()
+	grid.visible = false
+	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	var box := _trace_bounds2()
+	var view := get_viewport().get_visible_rect().size
+	var need_h: float = (box[1].y - box[0].y) * 1.3 + 30.0
+	var need_w: float = (box[1].x - box[0].x) * 1.3 + 30.0
+	var size := maxf(need_h, need_w * view.y / view.x)
+	var mid: Vector2 = (box[0] + box[1]) * 0.5
+	target = Vector3(mid.x, (trace_report.min + trace_report.max) * 0.5, mid.y)
+	distance = size / 0.9
+	yaw = 0.0
+	pitch = -PI / 2.0
+	_update_camera()
+	_trace_rebuild_view()
+	trace_overlay_text = "Трасса: %s, перепад высот %.1f м" % [TraceMath.meters(trace_report.length), trace_report.max - trace_report.min]
+	trace_overlay.visible = true
+	trace_overlay.queue_redraw()
+	for i in 4:
+		await get_tree().process_frame
+	var image := get_viewport().get_texture().get_image()
+	trace_overlay.visible = false
+	for c in hidden:
+		if is_instance_valid(c):
+			c.visible = true
+	grid.visible = true
+	camera.projection = saved.projection
+	target = saved.target
+	distance = saved.distance
+	yaw = saved.yaw
+	pitch = saved.pitch
+	_update_camera()
+	_trace_rebuild_view()
+	return image
+
+
+func _trace_draw_overlay() -> void:
+	if not trace_overlay.visible:
+		return
+	var font := ThemeDB.fallback_font
+	var view := trace_overlay.size
+	var px_per_m := view.y / maxf(camera.size, 0.001)
+	var length := 1.0
+	for candidate in [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0]:
+		if candidate * px_per_m <= view.x * 0.3:
+			length = candidate
+	var bar := length * px_per_m
+	var origin := Vector2(30, view.y - 50)
+	trace_overlay.draw_rect(Rect2(origin - Vector2(10, 34), Vector2(bar + 20, 62)), Color(0, 0, 0, 0.55))
+	trace_overlay.draw_line(origin, origin + Vector2(bar, 0), Color.WHITE, 4.0)
+	trace_overlay.draw_line(origin - Vector2(0, 8), origin + Vector2(0, 8), Color.WHITE, 3.0)
+	trace_overlay.draw_line(origin + Vector2(bar, -8), origin + Vector2(bar, 8), Color.WHITE, 3.0)
+	trace_overlay.draw_line(origin + Vector2(bar * 0.5, -5), origin + Vector2(bar * 0.5, 5), Color.WHITE, 2.0)
+	trace_overlay.draw_string(font, origin + Vector2(0, -14), "0", HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color.WHITE)
+	trace_overlay.draw_string(font, origin + Vector2(bar - 6, -14), ("%d м" % length) if length < 1000.0 else ("%d км" % (length / 1000.0)), HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color.WHITE)
+	# стрелка севера
+	var c := Vector2(view.x - 56, 90)
+	trace_overlay.draw_rect(Rect2(c - Vector2(38, 70), Vector2(76, 128)), Color(0, 0, 0, 0.55))
+	trace_overlay.draw_colored_polygon(PackedVector2Array([c + Vector2(0, -52), c + Vector2(16, 14), c + Vector2(0, 4), c + Vector2(-16, 14)]), Color(1, 0.3, 0.3))
+	trace_overlay.draw_string(font, c + Vector2(-9, 46), "С", HORIZONTAL_ALIGNMENT_LEFT, -1, 28, Color.WHITE)
+	trace_overlay.draw_rect(Rect2(Vector2(16, 14), Vector2(font.get_string_size(trace_overlay_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 22).x + 20, 38)), Color(0, 0, 0, 0.55))
+	trace_overlay.draw_string(font, Vector2(26, 42), trace_overlay_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.WHITE)
+
+
+static func _nice_step(span: float, count: int) -> float:
+	var raw := span / maxf(count, 1)
+	var magnitude := pow(10.0, floor(log(maxf(raw, 0.0001)) / log(10.0)))
+	for m in [1.0, 2.0, 5.0, 10.0]:
+		if raw <= m * magnitude:
+			return m * magnitude
+	return 10.0 * magnitude
+
+
+## Профиль высот отдельной картинкой: по обеим осям метры, подписи и сетка.
+func _trace_render_profile(rows: Array, ab: Dictionary) -> Image:
+	var sv := SubViewport.new()
+	sv.size = Vector2i(1600, 760)
+	sv.transparent_bg = false
+	sv.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var ctl := Control.new()
+	ctl.size = Vector2(1600, 760)
+	sv.add_child(ctl)
+	ctl.draw.connect(_trace_draw_profile_big.bind(ctl, rows, ab))
+	add_child(sv)
+	ctl.queue_redraw()
+	for i in 3:
+		await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	var image := sv.get_texture().get_image()
+	sv.queue_free()
+	return image
+
+
+func _trace_draw_profile_big(ctl: Control, rows: Array, ab: Dictionary) -> void:
+	var font := ThemeDB.fallback_font
+	var size := ctl.size
+	ctl.draw_rect(Rect2(Vector2.ZERO, size), Color.WHITE)
+	var left := 120.0
+	var right := 40.0
+	var top := 140.0
+	var bottom := 90.0
+	var plot := Rect2(left, top, size.x - left - right, size.y - top - bottom)
+	var span_x := 1.0
+	var lo := INF
+	var hi := -INF
+	for r in rows:
+		span_x = maxf(span_x, r.dist_flat_m)
+		for key in ["z", "road_z", "ground_z"]:
+			var v: float = r[key]
+			if not is_nan(v):
+				lo = minf(lo, v)
+				hi = maxf(hi, v)
+	var pad := maxf((hi - lo) * 0.08, 0.5)
+	lo -= pad
+	hi += pad
+	var sx := plot.size.x / span_x
+	var sy := plot.size.y / (hi - lo)
+	var xs := _nice_step(span_x, 10)
+	var ys := _nice_step(hi - lo, 7)
+	var grey := Color(0.82, 0.82, 0.82)
+	var x := 0.0
+	while x <= span_x + 0.001:
+		var px := plot.position.x + x * sx
+		ctl.draw_line(Vector2(px, plot.position.y), Vector2(px, plot.end.y), grey, 1.0)
+		ctl.draw_string(font, Vector2(px - 24, plot.end.y + 30), "%d" % x if xs >= 1.0 else "%.1f" % x, HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.BLACK)
+		x += xs
+	var y := ceilf(lo / ys) * ys
+	while y <= hi:
+		var py := plot.end.y - (y - lo) * sy
+		ctl.draw_line(Vector2(plot.position.x, py), Vector2(plot.end.x, py), grey, 1.0)
+		var shown := 0.0 if absf(y) < 0.0001 else y
+		ctl.draw_string(font, Vector2(8, py + 8), ("%.0f" % shown) if ys >= 1.0 else ("%.1f" % shown), HORIZONTAL_ALIGNMENT_LEFT, -1, 22, Color.BLACK)
+		y += ys
+	ctl.draw_rect(plot, Color.BLACK, false, 2.0)
+	for series in [["ground_z", Color(0.55, 0.38, 0.15), 3.0], ["road_z", Color(0.15, 0.15, 0.15), 3.0], ["z", Color(0.95, 0.15, 0.5), 4.0]]:
+		var line := PackedVector2Array()
+		for r in rows:
+			var v: float = r[series[0]]
+			if is_nan(v):
+				if line.size() > 1:
+					ctl.draw_polyline(line, series[1], series[2], true)
+				line = PackedVector2Array()
+				continue
+			line.append(Vector2(plot.position.x + r.dist_flat_m * sx, plot.end.y - (v - lo) * sy))
+		if line.size() > 1:
+			ctl.draw_polyline(line, series[1], series[2], true)
+	var run := 0.0
+	var flat_at := PackedFloat32Array()
+	for i in trace_path.size():
+		if i > 0:
+			run += TraceMath.flat_dist(trace_path[i], trace_path[i - 1])
+		flat_at.append(run)
+	for k in trace_anchor_at.size():
+		var px := plot.position.x + flat_at[trace_anchor_at[k]] * sx
+		ctl.draw_line(Vector2(px, plot.position.y), Vector2(px, plot.end.y), Color(0.2, 0.5, 1.0), 2.0)
+		ctl.draw_string(font, Vector2(px - 8, plot.position.y - 10), TraceMath.label(k), HORIZONTAL_ALIGNMENT_LEFT, -1, 26, Color(0.1, 0.3, 0.9))
+	ctl.draw_string(font, Vector2(left, 36), "Профиль высот трассы А → Б: длина %s, перепад %.1f м, самый крутой уклон %.1f%% (окно 10 м)" % [TraceMath.meters(trace_report.length), trace_report.max - trace_report.min, trace_report.max_slope], HORIZONTAL_ALIGNMENT_LEFT, -1, 26, Color.BLACK)
+	ctl.draw_string(font, Vector2(left, 66), "Масштаб по вертикали ×%.1f относительно горизонтали (метры по обеим осям)" % (sy / sx), HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color(0.3, 0.3, 0.3))
+	ctl.draw_string(font, Vector2(plot.position.x + plot.size.x * 0.5 - 200, size.y - 36), "Расстояние от А по горизонтали, м", HORIZONTAL_ALIGNMENT_LEFT, -1, 24, Color.BLACK)
+	ctl.draw_string(font, Vector2(8, plot.position.y - 44), "Высота z, м", HORIZONTAL_ALIGNMENT_LEFT, -1, 24, Color.BLACK)
+	var lx := plot.end.x - 640.0
+	for item in [["линия трассы", Color(0.95, 0.15, 0.5)], ["дорога", Color(0.15, 0.15, 0.15)], ["земля без дороги", Color(0.55, 0.38, 0.15)]]:
+		ctl.draw_line(Vector2(lx, 100), Vector2(lx + 30, 100), item[1], 4.0)
+		ctl.draw_string(font, Vector2(lx + 36, 108), item[0], HORIZONTAL_ALIGNMENT_LEFT, -1, 20, Color.BLACK)
+		lx += 36.0 + font.get_string_size(item[0], HORIZONTAL_ALIGNMENT_LEFT, -1, 20).x + 24.0
+
+
+func _trace_shot_top() -> void:
+	if trace_path.size() < 2 or DisplayServer.get_name() == "headless":
+		_say("Сначала проложите трассу: нужны две отметки")
+		return
+	var image := await _trace_capture_top()
+	_ask_file(true, ["png"], func(path: String):
+		_say(("Снимок сверху сохранён: " + path) if image.save_png(path) == OK else "Не удалось сохранить снимок"), "trace_top.png")
+
+
+func _trace_shot_profile() -> void:
+	if trace_path.size() < 2 or DisplayServer.get_name() == "headless":
+		_say("Сначала проложите трассу: нужны две отметки")
+		return
+	_say("Рисую профиль...")
+	var box := _trace_bounds2()
+	var pad := 30.0
+	var sampler := _trace_sampler2(box[0] - Vector2(pad, pad), box[1] + Vector2(pad, pad))
+	var rows: Array = []
+	for st in TraceMath.stations(trace_path, 1.0):
+		var p: Vector3 = st.p
+		rows.append({"dist_flat_m": st.flat, "z": p.y, "road_z": _trace_h2(sampler, p.x, p.z, p.y + 0.6, 2), "ground_z": _trace_h2(sampler, p.x, p.z, p.y + 2.5, 1)})
+	var image := await _trace_render_profile(rows, _trace_ab())
+	_ask_file(true, ["png"], func(path: String):
+		_say(("Профиль сохранён: " + path) if image.save_png(path) == OK else "Не удалось сохранить профиль"), "trace_profile.png")
+
+
+# ---------- предпросмотр замены дороги: висит над землёй / уходит под землю ----------
+
+var trace_preview_dialog := ConfirmationDialog.new()
+var trace_preview_nodes: Array = []
+var trace_preview_glb := ""
+var trace_preview_meta := {}
+
+
+func _build_trace_preview_ui() -> void:
+	trace_preview_dialog.title = "Предпросмотр замены дороги"
+	trace_preview_dialog.ok_button_text = "Поставить модель"
+	trace_preview_dialog.cancel_button_text = "Отмена"
+	trace_preview_dialog.dialog_autowrap = true
+	trace_preview_dialog.confirmed.connect(func():
+		_trace_preview_clear()
+		_replace_with(trace_preview_glb, trace_preview_meta))
+	trace_preview_dialog.canceled.connect(_trace_preview_clear)
+	ui.add_child(trace_preview_dialog)
+
+
+func _trace_preview_clear() -> void:
+	for n in trace_preview_nodes:
+		if is_instance_valid(n):
+			n.queue_free()
+	trace_preview_nodes = []
+
+
+## Ставит новую модель по meta.json поверх карты, сверяет её верх с землёй и подсвечивает:
+## оранжевый - дорога выше земли больше чем на 0.35 м (висит), красный - земля выше дороги (дорога под землёй).
+func _trace_preview(glb: String, meta: Dictionary) -> void:
+	_trace_preview_clear()
+	trace_preview_glb = glb
+	trace_preview_meta = meta
+	var model := _load_glb(glb)
+	if model == null:
+		_say("Не удалось прочитать модель из GLB")
+		return
+	var holder := Node3D.new()
+	add_child(holder)
+	holder.add_child(model)
+	var pos := Vector3(meta.pos[0], meta.pos[1], meta.pos[2])
+	var rot := Vector3(meta.rot[0], meta.rot[1], meta.rot[2])
+	holder.transform = Transform3D(_basis(rot).scaled_local(Vector3.ONE * float(meta.get("scale", 1.0))), _to_godot(pos))
+	trace_preview_nodes.append(holder)
+	var parts: Array = []
+	var box := AABB()
+	var have := false
+	for mi in _meshes_of(holder):
+		if mi.mesh == null:
+			continue
+		var tri: TriangleMesh = mi.mesh.generate_triangle_mesh()
+		if tri == null:
+			continue
+		parts.append([mi.global_transform.affine_inverse(), mi.global_transform, tri])
+		var wb: AABB = mi.global_transform * mi.mesh.get_aabb()
+		box = wb if not have else box.merge(wb)
+		have = true
+	if not have:
+		_say("В модели нет геометрии")
+		_trace_preview_clear()
+		return
+	var step := 1.0
+	while (box.size.x / step) * (box.size.z / step) > 40000.0:
+		step *= 1.5
+	var sampler := _trace_sampler2(Vector2(box.position.x - 2, box.position.z - 2), Vector2(box.end.x + 2, box.end.z + 2))
+	var tool := SurfaceTool.new()
+	tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var cells := 0
+	var hang := 0
+	var under := 0
+	var worst_hang := 0.0
+	var worst_under := 0.0
+	var no_ground := 0
+	var x := box.position.x + step * 0.5
+	while x < box.end.x:
+		var z := box.position.z + step * 0.5
+		while z < box.end.z:
+			var top := -INF
+			var origin := Vector3(x, box.end.y + 1.0, z)
+			for part in parts:
+				var inverse: Transform3D = part[0]
+				var found: Dictionary = (part[2] as TriangleMesh).intersect_ray(inverse * origin, (inverse.basis * Vector3.DOWN).normalized())
+				if not found.is_empty():
+					var world: Transform3D = part[1]
+					top = maxf(top, (world * (found.position as Vector3)).y)
+			if top > -INF:
+				cells += 1
+				var ground := _trace_h2(sampler, x, z, top + 6.0, 1)
+				var color := Color(0.2, 0.9, 0.3, 0.35)
+				if is_nan(ground):
+					no_ground += 1
+					color = Color(0.6, 0.6, 0.6, 0.3)
+				else:
+					var diff := top - ground
+					if diff > 0.35:
+						hang += 1
+						worst_hang = maxf(worst_hang, diff)
+						color = Color(1.0, 0.6, 0.0, 0.7)
+					elif diff < -0.05:
+						under += 1
+						worst_under = minf(worst_under, diff)
+						color = Color(1.0, 0.1, 0.1, 0.75)
+				var h := step * 0.5
+				var y := top + 0.12
+				var corners := [Vector3(x - h, y, z - h), Vector3(x + h, y, z - h), Vector3(x + h, y, z + h), Vector3(x - h, y, z + h)]
+				for idx in [0, 1, 2, 0, 2, 3]:
+					tool.set_color(color)
+					tool.add_vertex(corners[idx])
+			z += step
+		x += step
+	if cells > 0:
+		var overlay := MeshInstance3D.new()
+		overlay.mesh = tool.commit()
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.vertex_color_use_as_albedo = true
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.no_depth_test = true
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		m.render_priority = 15
+		overlay.material_override = m
+		add_child(overlay)
+		trace_preview_nodes.append(overlay)
+	target = box.get_center()
+	distance = clampf(maxf(box.size.x, box.size.z) * 1.1 + 20.0, 30.0, 9000.0)
+	_update_camera()
+	var text := "Новая дорога встала в точку А по meta.json (старая, если осталась на карте, не удалена).\n"
+	text += "Проверено клеток модели: %d (шаг %.1f м).\n" % [cells, step]
+	if cells > 0:
+		text += "Висит над землёй (выше 0.35 м): %.1f%% клеток, самое большое %.2f м - оранжевое.\n" % [100.0 * hang / cells, worst_hang]
+		text += "Под землёй (земля выше дороги): %.1f%% клеток, самое глубокое %.2f м - красное.\n" % [100.0 * under / cells, -worst_under]
+		text += "Лежит на земле (в пределах допуска): %.1f%% - зелёное.\n" % (100.0 * (cells - hang - under - no_ground) / cells)
+		if no_ground > 0:
+			text += "Нет земли под моделью: %.1f%% клеток - серое (модели рядом не загружены или земли нет).\n" % (100.0 * no_ground / cells)
+	else:
+		text += "Модель не попала ни в одну клетку проверки.\n"
+	text += "Землёй считается всё, кроме дороги (текстуры road/asphalt и то, на что вы нажимали при трассировке)."
+	touches.clear()
+	trace_preview_dialog.dialog_text = text
+	trace_preview_dialog.popup_centered(Vector2i(620, 0))
+	preview_stats = {"cells": cells, "hang": hang, "under": under, "worst_hang": worst_hang, "worst_under": worst_under, "no_ground": no_ground}
+
+
+var preview_stats := {}
