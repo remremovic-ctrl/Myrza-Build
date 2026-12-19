@@ -373,6 +373,15 @@ func _run() -> void:
 	if not reopened or main.objects.size() != count_before:
 		_fail("project zip %d/%d" % [main.objects.size(), count_before])
 		return
+	# зоны карты и отчёт
+	var zs: Array = main._zones()
+	if zs.is_empty() or main._model_report().text == "":
+		_fail("zones")
+		return
+	main._zone_only(zs[0])
+	main._show_all()
+	main._open_zones()
+	main.zone_dialog.hide()
 	# соседние, копия подряд, линейка
 	main.picked = [0]
 	main.selected = 0

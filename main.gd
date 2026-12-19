@@ -356,6 +356,7 @@ func _build_ui() -> void:
 	_menu(top, "Файл", [
 		["Новая карта", func(): _unless_dirty("Начать новую карту?", _new_map)],
 		["Открыть...", func(): _unless_dirty("Открыть другой файл?", func(): _ask_file(false, [OPEN_FILTER], _open_file))],
+		["Добавить кэш / файлы игры (ZIP)...", _add_cache],
 		["Сохранить", _save],
 		["Сохранить проект в ZIP (с моделями игры)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(true))],
 		["Сохранить проект в ZIP (лёгкий, без моделей)...", func(): _ask_file(true, ["*.zip"], _save_project_zip.bind(false))],
@@ -454,6 +455,7 @@ func _build_ui() -> void:
 		["Перейти к координатам...", _open_goto],
 		[],
 		["Ровные цвета на всей карте вкл/выкл (без пятен)", _toggle_flat_all],
+		["Зоны карты (районы, интерьеры)...", _open_zones],
 		["Линейка вкл/выкл", _toggle_ruler],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
 		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
@@ -683,7 +685,16 @@ func _build_popups() -> void:
 
 	report_dialog.title = "Проверка моделей"
 	report_dialog.dialog_autowrap = true
+	report_dialog.add_button("Добавить кэш / файлы игры", false, "cache")
+	report_dialog.add_button("Зоны карты", false, "zones")
+	report_dialog.custom_action.connect(func(action: StringName):
+		report_dialog.hide()
+		if action == &"cache":
+			_add_cache()
+		elif action == &"zones":
+			_open_zones.call_deferred())
 	ui.add_child(report_dialog)
+	_build_zone_ui(ui)
 
 	start_screen.title = "Myrza Build"
 	start_screen.ok_button_text = "Закрыть"
@@ -1604,20 +1615,23 @@ func _goto() -> void:
 	_update_camera()
 
 
-## Объясняет, почему вместо моделей кубики.
+## Объясняет, почему вместо моделей кубики, и где искать недостающее.
 func _model_report() -> Dictionary:
 	var used := {}
 	for o in objects:
 		if o.model >= 0:
-			used[o.model] = true
+			used[o.model] = used.get(o.model, 0) + 1
 	var no_description: Array = []
 	var no_file: Array = []
+	var lost := 0
 	for id in used:
 		if not assets.defs.has(id):
 			no_description.append(id)
+			lost += used[id]
 		elif not assets.files.has(assets.defs[id][0] + ".dff"):
 			no_file.append(assets.defs[id][0])
-	no_description.sort()
+			lost += used[id]
+	no_description.sort_custom(func(x, y): return used[x] > used[y])
 	var dff := 0
 	var txd := 0
 	for file_name in assets.files:
@@ -1625,13 +1639,18 @@ func _model_report() -> Dictionary:
 			dff += 1
 		elif file_name.ends_with(".txd"):
 			txd += 1
-	var text := "Моделей на карте: %d\nОписаний (.ide): %d\nФайлов .dff: %d, .txd: %d\n" % [used.size(), assets.defs.size(), dff, txd]
-	text += "\nНет описания: %d" % no_description.size()
+	var text := "Моделей на карте: %d (объектов: %d)\n" % [used.size(), objects.size()]
+	text += "Найдено моделей: %d, без модели (кубики): %d объектов\n" % [used.size() - no_description.size() - no_file.size(), lost]
+	text += "Подключено файлов: описаний .ide: %d, .dff: %d, .txd: %d, текстур клиента (texdb): %d\n" % [assets.defs.size(), dff, txd, assets.texdb_count()]
 	if not no_description.is_empty():
-		text += " (номера " + ", ".join(PackedStringArray(no_description.slice(0, 6).map(func(v): return str(v)))) + ")"
-	text += "\nНет файла модели: %d" % no_file.size()
+		var top := PackedStringArray()
+		for id in no_description.slice(0, 8):
+			top.append("%d (×%d)" % [id, used[id]])
+		text += "\n1) НЕТ ОПИСАНИЯ (.ide) для %d моделей: %s\n" % [no_description.size(), ", ".join(top)]
+		text += "   Это обычные модели GTA SA. Их названия записаны в файлах .ide папки data/maps (в клиенте это папка data рядом с texdb: …/files/data) или в обычной GTA SA. Добавьте их кнопкой «Добавить кэш / файлы игры».\n"
 	if not no_file.is_empty():
-		text += " (" + ", ".join(PackedStringArray(no_file.slice(0, 4))) + ")"
+		text += "\n2) НЕТ ФАЙЛА МОДЕЛИ для %d: %s\n" % [no_file.size(), ", ".join(PackedStringArray(no_file.slice(0, 8)))]
+		text += "   Модель описана, но самого .dff нет. Ищите в .img (gta3.img, samp.img, gta_int.img в папке texdb) или в кэше сервера (папки cache, download, files рядом с texdb).\n"
 	for path in assets.zips:
 		var kinds := {}
 		for e in GameAssets.zip_entries(path):
@@ -1640,10 +1659,138 @@ func _model_report() -> Dictionary:
 		var parts := PackedStringArray()
 		for extension in kinds:
 			parts.append("%s: %d" % [extension, kinds[extension]])
-		text += "\n\nВ архиве %s\n%s" % [path.get_file(), ", ".join(parts.slice(0, 14))]
-	if no_description.size() > 0:
-		text += "\n\nНужны файлы описаний: укажите папку GTA SA для ПК (Файл → Папка игры), в ней data/maps/*.ide."
+		text += "\nВ архиве %s: %s" % [path.get_file(), ", ".join(parts.slice(0, 14))]
+	var zones := _zones()
+	if zones.size() > 1:
+		text += "\n\nКарта состоит из %d отдельных зон (районы и интерьеры лежат далеко друг от друга и на разной высоте). Кнопка «Зоны карты» показывает каждую отдельно." % zones.size()
 	return {"text": text, "missing": no_description.size() + no_file.size()}
+
+
+# ---------- зоны карты ----------
+
+var zone_dialog := AcceptDialog.new()
+var zone_list := ItemList.new()
+var zone_cache: Array = []
+
+
+func _build_zone_ui(ui: Control) -> void:
+	zone_dialog.title = "Зоны карты"
+	zone_dialog.ok_button_text = "Закрыть"
+	zone_dialog.add_button("Перейти", false, "go")
+	zone_dialog.add_button("Только эта", false, "only")
+	zone_dialog.add_button("Показать всё", false, "all")
+	var column := VBoxContainer.new()
+	var hint := Label.new()
+	hint.text = "Карта лежит в нескольких местах: улицы и интерьеры. Выберите зону."
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	column.add_child(hint)
+	zone_list.custom_minimum_size = Vector2(700, 360)
+	zone_list.add_theme_font_size_override("font_size", 20)
+	column.add_child(zone_list)
+	zone_dialog.add_child(column)
+	zone_dialog.custom_action.connect(func(action: StringName):
+		var pick := zone_list.get_selected_items()
+		if action == &"all":
+			_show_all()
+			_say("Показаны все объекты")
+		elif not pick.is_empty():
+			_zone_go(zone_cache[pick[0]])
+			if action == &"only":
+				_zone_only(zone_cache[pick[0]]))
+	zone_list.item_activated.connect(func(index: int): _zone_go(zone_cache[index]))
+	ui.add_child(zone_dialog)
+
+
+## Делит объекты на группы: соседние (до ~60 м по каждой оси) считаются одной зоной.
+func _zones() -> Array:
+	var cell := 60.0
+	var grid := {}
+	for i in objects.size():
+		var p: Vector3 = objects[i].pos
+		var key := Vector3i(floori(p.x / cell), floori(p.y / cell), floori(p.z / cell))
+		if not grid.has(key):
+			grid[key] = []
+		grid[key].append(i)
+	var seen := {}
+	var zones: Array = []
+	for key in grid:
+		if seen.has(key):
+			continue
+		seen[key] = true
+		var stack: Array = [key]
+		var members: Array = []
+		while not stack.is_empty():
+			var k: Vector3i = stack.pop_back()
+			members.append_array(grid[k])
+			for dx in range(-1, 2):
+				for dy in range(-1, 2):
+					for dz in range(-1, 2):
+						var n := k + Vector3i(dx, dy, dz)
+						if grid.has(n) and not seen.has(n):
+							seen[n] = true
+							stack.append(n)
+		zones.append(members)
+	zones.sort_custom(func(x, y): return x.size() > y.size())
+	return zones
+
+
+func _zone_box(zone: Array) -> AABB:
+	var box := AABB(objects[zone[0]].pos, Vector3.ZERO)
+	for i in zone:
+		box = box.expand(objects[i].pos)
+	return box
+
+
+func _open_zones() -> void:
+	touches.clear()
+	zone_cache = _zones()
+	zone_list.clear()
+	for n in zone_cache.size():
+		var zone: Array = zone_cache[n]
+		var box := _zone_box(zone)
+		var c := box.get_center()
+		var kind := "улица" if c.z < 300.0 else "интерьер / высота"
+		zone_list.add_item("%d. %d объектов, %s\n    центр %d, %d, %d · размер %d × %d м" % [n + 1, zone.size(), kind, c.x, c.y, c.z, box.size.x, box.size.y])
+	if zone_cache.is_empty():
+		_say("На карте нет объектов")
+		return
+	zone_list.select(0)
+	zone_dialog.popup_centered(Vector2i(760, 640))
+
+
+func _zone_go(zone: Array) -> void:
+	var box := _zone_box(zone)
+	target = _to_godot(box.get_center())
+	distance = clampf(maxf(box.size.x, box.size.y) * 0.9, 30.0, 700.0)
+	_update_camera()
+
+
+func _zone_only(zone: Array) -> void:
+	var inside := {}
+	for i in zone:
+		inside[i] = true
+	for i in objects.size():
+		if inside.has(i):
+			objects[i].erase("hidden")
+			nodes[i].visible = true
+		else:
+			objects[i]["hidden"] = true
+			nodes[i].visible = false
+	stream_dirty = true
+	_say("Показана одна зона (%d объектов). «Показать всё» вернёт остальное" % zone.size())
+
+
+## Куда смотреть после загрузки: самая большая зона на улице, иначе самая большая вообще.
+func _zone_start(zones: Array) -> Array:
+	for zone in zones:
+		if _zone_box(zone).get_center().z < 300.0:
+			return zone
+	return zones[0]
+
+
+func _add_cache() -> void:
+	report_dialog.hide()
+	_ask_file(false, ["*.zip"], _import_zip)
 
 
 func _show_report() -> void:
@@ -2631,12 +2778,19 @@ func _open_file(path: String) -> void:
 	current_path = path
 	current_slot = ""
 	_reset_document()
-	if not objects.is_empty():
+	var zones := _zones() if not objects.is_empty() else []
+	if zones.size() > 1:
+		_zone_go(_zone_start(zones))
+	elif not objects.is_empty():
 		target = _to_godot(objects[0].pos)
 		_update_camera()
 	_remember_session()
-	_say("Объектов: %d" % objects.size())
-	_report_if_missing()
+	_say("Объектов: %d%s" % [objects.size(), (", зон: %d (Вид → Зоны карты)" % zones.size()) if zones.size() > 1 else ""])
+	if not start_screen.visible:
+		if _model_report().missing > 0:
+			_show_report()
+		elif zones.size() > 1:
+			_open_zones()
 
 
 ## Распаковывает архив в память приложения и загружает из него карту или модели.
