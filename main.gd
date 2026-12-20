@@ -31,6 +31,8 @@ var draw_distance := 1500.0
 var repeat_timer := Timer.new()
 var repeat_action := Callable()
 var placeholder_mesh := BoxMesh.new()
+var missing_material: StandardMaterial3D
+var missing_mesh: ArrayMesh
 var pending: Array = []     # модели, которые ещё читаются
 var pending_total := 0
 var waiting := {}           # модель -> узлы, которые ждут её
@@ -3813,6 +3815,23 @@ func _load_model_only(model: int) -> void:
 	pending = []
 
 
+## Гарантирует, что у объекта в узле лежит настоящая модель (а не заглушка из-за ленивой подгрузки).
+## Возвращает true, если пришлось грузить модель заново (тогда её после записи надо освободить).
+func _ensure_model_nodes(group: Array, model: int) -> bool:
+	if model < 0:
+		return false
+	var ready := assets.is_ready(model)
+	var need := not ready
+	if ready:
+		for i in group:
+			if _parts_of(nodes[i], Transform3D.IDENTITY).is_empty():
+				need = true
+				break
+	if need:
+		_load_model_only(model)
+	return not ready
+
+
 ## Освобождает память модели: узлы снова становятся заглушками, текстуры забываются.
 func _release_model(model: int) -> void:
 	for j in mini(objects.size(), nodes.size()):
@@ -3844,7 +3863,7 @@ func _parts_of(source: Node3D, place: Transform3D) -> Array:
 
 
 ## Добавляет объект в писатель GLB; возвращает число добавленных узлов.
-func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool, shared_col: Dictionary) -> int:
+func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool, shared_col: Dictionary, with_missing := false) -> int:
 	var count := 0
 	var label := _safe_name(_title(objects[index]))
 	for part in _parts_of(nodes[index], place):
@@ -3852,6 +3871,18 @@ func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool
 		var id := w.add_mesh(key, part.mesh, part.mats)
 		if id >= 0:
 			w.add_node(label, id, part.xf)
+			count += 1
+	if count == 0 and with_missing:
+		# Модель не найдена: вместо пустоты оранжевый куб, чтобы объект остался на месте.
+		if missing_material == null:
+			missing_material = StandardMaterial3D.new()
+			missing_material.albedo_color = Color(1.0, 0.55, 0.1)
+		if missing_mesh == null:
+			missing_mesh = ArrayMesh.new()
+			missing_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, placeholder_mesh.get_mesh_arrays())
+		var cube_id := w.add_mesh("missing|cube", missing_mesh, [missing_material])
+		if cube_id >= 0:
+			w.add_node("missing_" + label, cube_id, place)
 			count += 1
 	if with_collision and collision_mode != 0:
 		var o: Dictionary = objects[index]
@@ -3907,14 +3938,13 @@ func _export_map_now(path: String) -> void:
 	for m in models:
 		var was_ready: bool = m < 0 or assets.is_ready(m)
 		_log_step("Модель %d (%d из %d), готово ранее: %s, файл: %d МБ, кэш текстур: %d МБ" % [m, done + 1, models.size(), was_ready, w.size_bytes() / 1048576, assets.texture_cache_bytes() / 1048576])
-		if not was_ready:
-			_load_model_only(m)
+		var loaded_here := _ensure_model_nodes(groups[m], m)
 		for i in groups[m]:
-			var added := _glb_add(w, i, nodes[i].global_transform, true, shared_col)
+			var added := _glb_add(w, i, nodes[i].global_transform, true, shared_col, true)
 			if added == 0:
 				missing += 1
 			made += added
-		if not was_ready:
+		if loaded_here:
 			_release_model(m)
 		if assets.texture_cache_bytes() > 120000000:
 			assets.release_textures()
@@ -3959,7 +3989,7 @@ func _export_picked(path: String) -> void:
 		return
 	var shared_col := {}
 	for i in picked:
-		_glb_add(w, i, nodes[i].global_transform, false, shared_col)
+		_glb_add(w, i, nodes[i].global_transform, false, shared_col, true)
 	var error := w.finish(path)
 	_say("Сохранено: " + path if error == OK else "Ошибка записи GLB (%s): %s\nФайл: %s" % [error, error_string(error), path])
 
@@ -4049,6 +4079,7 @@ func _export_godot(folder: String) -> void:
 	var used_names := {}
 	var made := 0
 	var no_mesh := 0
+	var missing_ids := {}
 	var order: Array = []
 	for i in objects.size():
 		var o: Dictionary = objects[i]
@@ -4067,25 +4098,38 @@ func _export_godot(folder: String) -> void:
 		order.append(i)
 	order.sort_custom(func(x, y): return objects[x].model < objects[y].model or (objects[x].model == objects[y].model and x < y))
 	var current := -2
-	var current_was_ready := true
+	var current_loaded_here := false
+	var by_model := {}
+	for j in objects.size():
+		var mm: int = objects[j].model
+		if not by_model.has(mm):
+			by_model[mm] = []
+		by_model[mm].append(j)
+	var missing_box_done := false
 	for n in order.size():
 		var i: int = order[n]
 		var model: int = objects[i].model
 		if model != current:
-			if current >= 0 and not current_was_ready:
+			if current >= 0 and current_loaded_here:
 				_release_model(current)
 				if assets.texture_cache_bytes() > 120000000:
 					assets.release_textures()
 			current = model
-			current_was_ready = model < 0 or assets.is_ready(model)
-			if not current_was_ready:
-				_load_model_only(model)
+			current_loaded_here = _ensure_model_nodes(by_model[model], model)
 		_log_step("Для Годота: объект %d, модель %d (%d из %d)" % [i, model, n + 1, order.size()])
 		var w := GlbStream.new()
 		var good := w.begin()
 		var added := 0
+		var is_missing := _parts_of(nodes[i], Transform3D.IDENTITY).is_empty()
+		if is_missing:
+			# Данные модели не нашлись: один общий файл-заглушка (оранжевый куб) на все такие объекты.
+			files[_node_key(objects[i])] = "missing_box"
+			missing_ids[model] = missing_ids.get(model, 0) + 1
+			if missing_box_done:
+				continue
+			missing_box_done = true
 		if good:
-			added = _glb_add(w, i, Transform3D.IDENTITY, true, {})
+			added = _glb_add(w, i, Transform3D.IDENTITY, true, {}, true)
 		if not good or added == 0:
 			files[_node_key(objects[i])] = ""
 			no_mesh += 1
@@ -4098,9 +4142,9 @@ func _export_godot(folder: String) -> void:
 			made += 1
 		_say("Для Годота: модели %d из %d" % [n + 1, order.size()])
 		await get_tree().process_frame
-	if current >= 0 and not current_was_ready:
+	if current >= 0 and current_loaded_here:
 		_release_model(current)
-		assets.release_textures()
+	assets.release_textures()
 	stream_dirty = true
 	# Куски карты и список объектов.
 	var chunks := {}
@@ -4111,8 +4155,8 @@ func _export_godot(folder: String) -> void:
 		var cx := int(floor(o.pos.x / CHUNK))
 		var cy := int(floor(o.pos.y / CHUNK))
 		var chunk := "chunk_%d_%d" % [cx, cy]
-		var name := "%s_%d" % [label if label != "" else "empty", i]
-		list.append({"index": i, "model": o.model, "name": name, "file": "models/%s.glb" % label if label != "" else "",
+		var name := ("missing_%d_%d" % [o.model, i]) if label == "missing_box" else ("%s_%d" % [label if label != "" else "empty", i])
+		list.append({"index": i, "model": o.model, "name": name, "missing": label.begins_with("missing_"), "file": "models/%s.glb" % label if label != "" else "",
 			"pos": [o.pos.x, o.pos.y, o.pos.z], "rot": [o.rot.x, o.rot.y, o.rot.z], "scale": o.get("scale", 1.0), "chunk": chunk})
 		if label == "":
 			continue
@@ -4140,11 +4184,51 @@ func _export_godot(folder: String) -> void:
 	for k in names.size():
 		map_text += '\n[node name="%s" parent="." instance=ExtResource("%d")]\n' % [names[k], k + 1]
 	_write_text(folder + "/map.tscn", map_text)
+	_write_text(folder + "/export_report.txt", _godot_report(names, chunks, missing_ids, made, no_mesh))
+	_write_text(folder + "/zones.json", JSON.stringify(_zone_table(), "\t"))
 	_write_text(folder + "/scene.myrza.json", _scene_json())   # чтобы открыть обратно в Myrza Build
 	_write_text(folder + "/objects.json", JSON.stringify({"coordinates": "GTA: x, y, z (z вверх), углы в градусах",
 		"chunk_size": CHUNK, "objects": list}, "\t"))
 	exporting = false
-	_say("Готово. Моделей: %d, кусков карты: %d, объектов: %d.\nПапку %s положите в корень проекта Годота и откройте %s/map.tscn" % [made, names.size(), objects.size(), project, project])
+	var lost := 0
+	for m in missing_ids:
+		lost += missing_ids[m]
+	_say("Готово. Моделей: %d, кусков карты: %d, объектов: %d.%s\nПапку %s положите в корень проекта Годота и откройте %s/map.tscn" % [made, names.size(), objects.size(),
+		(" Без модели (оранжевые кубы): %d видов. Список в export_report.txt" % missing_ids.size()) if lost > 0 else "", project, project])
+
+
+## Что попало в выгрузку для Годота и чего не хватило (пишется рядом с картой).
+func _godot_report(names: Array, chunks: Dictionary, missing_ids: Dictionary, made: int, no_mesh: int) -> String:
+	var total_in_chunks := 0
+	for c in chunks:
+		total_in_chunks += chunks[c].size()
+	var t := "Выгрузка для Годота\n"
+	t += "Объектов на карте: %d, попало в куски: %d, кусков (по %d м): %d\n" % [objects.size(), total_in_chunks, int(CHUNK), names.size()]
+	t += "Файлов моделей: %d (в том числе общий оранжевый куб missing_box.glb для объектов без модели)\n" % made
+	if no_mesh > 0:
+		t += "Не удалось записать моделей: %d\n" % no_mesh
+	if missing_ids.is_empty():
+		t += "Все модели найдены.\n"
+	else:
+		t += "\nМодели, данных которых не нашлось (объект стоит оранжевым кубом \"missing_<id>\"):\n"
+		var ids: Array = missing_ids.keys()
+		ids.sort_custom(func(a, b): return missing_ids[a] > missing_ids[b])
+		for m in ids:
+			var why := "файл модели не прочитан" if m < 0 else "нет описания .ide" if not assets.defs.has(m) else "нет файла .dff/.txd (описание есть: %s)" % assets.defs[m][0]
+			t += "  id %d: %d шт. - %s\n" % [m, missing_ids[m], why]
+		t += "\nКак исправить: в приложении «Добавить ГТА СА (основа)» (папка data с .ide и .img/texdb), потом выгрузить заново.\n"
+	return t
+
+
+## Районы карты для Годота: центр и размеры каждой зоны (улицы, интерьеры на высоте).
+func _zone_table() -> Array:
+	var out: Array = []
+	var zones := _zones()
+	for k in zones.size():
+		var box := _zone_box(zones[k])
+		var c := box.get_center()
+		out.append({"zone": k + 1, "objects": zones[k].size(), "center": [c.x, c.y, c.z], "size": [box.size.x, box.size.y, box.size.z]})
+	return out
 
 
 func _write_text(path: String, text: String) -> void:
