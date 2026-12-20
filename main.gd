@@ -1690,6 +1690,7 @@ func _build_zone_ui(ui: Control) -> void:
 	zone_dialog.add_button("Перейти", false, "go")
 	zone_dialog.add_button("Только эта", false, "only")
 	zone_dialog.add_button("Показать всё", false, "all")
+	zone_dialog.add_button("В Годот (этот район)", false, "godot")
 	var column := VBoxContainer.new()
 	var hint := Label.new()
 	hint.text = "Карта лежит в нескольких местах: улицы и интерьеры. Выберите зону."
@@ -1704,6 +1705,16 @@ func _build_zone_ui(ui: Control) -> void:
 		if action == &"all":
 			_show_all()
 			_say("Показаны все объекты")
+		elif action == &"godot":
+			if pick.is_empty():
+				_say("Выберите район в списке")
+			else:
+				var ids: Array = zone_cache[pick[0]].duplicate()
+				zone_dialog.hide()
+				_show_dialog(FileDialog.FILE_MODE_OPEN_DIR, [], func(f: String):
+					if not exporting:
+						export_subset = ids
+					_export_godot(f))
 		elif not pick.is_empty():
 			_zone_go(zone_cache[pick[0]])
 			if action == &"only":
@@ -4080,8 +4091,18 @@ static func _safe_name(text: String) -> String:
 
 
 ## Папка для проекта Годота: models/*.glb (каждая модель один раз), chunks/*.tscn, map.tscn, objects.json.
+var export_subset: Array = []   # индексы объектов для выгрузки одного района; пусто = вся карта
+
+
+func _export_ids() -> Array:
+	if not export_subset.is_empty():
+		return export_subset
+	return range(objects.size())
+
+
 func _export_godot(folder: String) -> void:
 	if exporting or objects.is_empty():
+		export_subset = []
 		return
 	exporting = true
 	await _before_export("Для Годота: готовлю...")
@@ -4096,7 +4117,7 @@ func _export_godot(folder: String) -> void:
 	var no_mesh := 0
 	var missing_ids := {}
 	var order: Array = []
-	for i in objects.size():
+	for i in _export_ids():
 		var o: Dictionary = objects[i]
 		var key := _node_key(o)
 		if files.has(key):
@@ -4115,7 +4136,7 @@ func _export_godot(folder: String) -> void:
 	var current := -2
 	var current_loaded_here := false
 	var by_model := {}
-	for j in objects.size():
+	for j in _export_ids():
 		var mm: int = objects[j].model
 		if not by_model.has(mm):
 			by_model[mm] = []
@@ -4164,7 +4185,7 @@ func _export_godot(folder: String) -> void:
 	# Куски карты и список объектов.
 	var chunks := {}
 	var list: Array = []
-	for i in objects.size():
+	for i in _export_ids():
 		var o: Dictionary = objects[i]
 		var label: String = files[_node_key(o)]
 		var cx := int(floor(o.pos.x / CHUNK))
@@ -4201,15 +4222,17 @@ func _export_godot(folder: String) -> void:
 	_write_text(folder + "/map.tscn", map_text)
 	_write_text(folder + "/export_report.txt", _godot_report(names, chunks, missing_ids, made, no_mesh))
 	_write_text(folder + "/zones.json", JSON.stringify(_zone_table(), "\t"))
-	_write_text(folder + "/scene.myrza.json", _scene_json())   # чтобы открыть обратно в Myrza Build
+	if export_subset.is_empty():
+		_write_text(folder + "/scene.myrza.json", _scene_json())   # чтобы открыть обратно в Myrza Build
 	_write_text(folder + "/objects.json", JSON.stringify({"coordinates": "GTA: x, y, z (z вверх), углы в градусах",
 		"chunk_size": CHUNK, "objects": list}, "\t"))
 	exporting = false
 	var lost := 0
 	for m in missing_ids:
 		lost += missing_ids[m]
-	_say("Готово. Моделей: %d, кусков карты: %d, объектов: %d.%s\nПапку %s положите в корень проекта Годота и откройте %s/map.tscn" % [made, names.size(), objects.size(),
+	_say("Готово. Моделей: %d, кусков карты: %d, объектов: %d.%s\nПапку %s положите в корень проекта Годота и откройте %s/map.tscn" % [made, names.size(), _export_ids().size(),
 		(" Без модели (оранжевые кубы): %d видов. Список в export_report.txt" % missing_ids.size()) if lost > 0 else "", project, project])
+	export_subset = []
 
 
 ## Что попало в выгрузку для Годота и чего не хватило (пишется рядом с картой).
@@ -4218,7 +4241,8 @@ func _godot_report(names: Array, chunks: Dictionary, missing_ids: Dictionary, ma
 	for c in chunks:
 		total_in_chunks += chunks[c].size()
 	var t := "Выгрузка для Годота\n"
-	t += "Объектов на карте: %d, попало в куски: %d, кусков (по %d м): %d\n" % [objects.size(), total_in_chunks, int(CHUNK), names.size()]
+	t += ("ТОЛЬКО ВЫБРАННЫЙ РАЙОН (не вся карта)\n" if not export_subset.is_empty() else "")
+	t += "Объектов на карте: %d, попало в куски: %d, кусков (по %d м): %d\n" % [_export_ids().size(), total_in_chunks, int(CHUNK), names.size()]
 	t += "Файлов моделей: %d (в том числе общий оранжевый куб missing_box.glb для объектов без модели)\n" % made
 	if no_mesh > 0:
 		t += "Не удалось записать моделей: %d\n" % no_mesh

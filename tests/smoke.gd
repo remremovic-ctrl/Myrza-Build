@@ -378,6 +378,15 @@ func _run() -> void:
 	if zs.is_empty() or main._model_report().text == "":
 		_fail("zones")
 		return
+	var zdir := "user://godot_zone_test"
+	main.export_subset = zs[0].duplicate()
+	await main._export_godot(zdir)
+	while main.exporting:
+		await process_frame
+	var zj = JSON.parse_string(FileAccess.get_file_as_string(zdir + "/objects.json"))
+	if zj == null or zj.objects.size() != zs[0].size() or not main.export_subset.is_empty():
+		_fail("zone export %d/%d" % [zj.objects.size() if zj else -1, zs[0].size()])
+		return
 	main._zone_only(zs[0])
 	main._show_all()
 	main._open_zones()
