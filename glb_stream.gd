@@ -82,6 +82,9 @@ func signature_of(materials: Array) -> String:
 
 ## Одна и та же текстура, прочитанная заново, узнаётся по коду «имя|txd», а не по объекту.
 static func _tex_key(m: BaseMaterial3D) -> String:
+	# Подмена текстуры (замена, заливка, слоты) не должна склеиваться со старой по коду из DFF.
+	if m.has_meta("tex_id"):
+		return "t:" + str(m.get_meta("tex_id"))
 	if m.has_meta("code") and not str(m.get_meta("code")).ends_with("|?"):
 		return "c:" + str(m.get_meta("code"))
 	return str(m.albedo_texture.get_instance_id())

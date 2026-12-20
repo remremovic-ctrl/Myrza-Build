@@ -33,6 +33,8 @@ var repeat_action := Callable()
 var placeholder_mesh := BoxMesh.new()
 var missing_material: StandardMaterial3D
 var missing_mesh: ArrayMesh
+var export_no_tex := {}   # код текстуры -> сколько раз материал остался без картинки при выгрузке
+var export_tex_ok := 0
 var pending: Array = []     # модели, которые ещё читаются
 var pending_total := 0
 var waiting := {}           # модель -> узлы, которые ждут её
@@ -1880,16 +1882,19 @@ func _apply_look(holder: Node3D, o: Dictionary) -> void:
 				m.albedo_color = Color.html(o.color)
 			if texture:
 				m.albedo_texture = texture
+				m.set_meta("tex_id", "o:%s" % (o.get("texture", "") if o.has("texture") else o.get("gtex", "")))
 			if retex.has(old.resource_name if old else ""):
 				var part := _texture_from_spec(retex[old.resource_name])
 				if part:
 					m.albedo_texture = part
+					m.set_meta("tex_id", "r:%s" % str(retex[old.resource_name]))
 					m.vertex_color_use_as_albedo = false
 					m.albedo_color = Color.WHITE
 			if mats.has(i) or mats.has(str(i)):
 				var slot := _mat_texture(String(mats.get(i, mats.get(str(i), ""))))
 				if slot:
 					m.albedo_texture = slot
+					m.set_meta("tex_id", "m:%s" % String(mats.get(i, mats.get(str(i), ""))))
 					m.vertex_color_use_as_albedo = false
 					m.albedo_color = Color.WHITE
 			if flat:
@@ -3867,6 +3872,14 @@ func _glb_add(w: GlbStream, index: int, place: Transform3D, with_collision: bool
 	var count := 0
 	var label := _safe_name(_title(objects[index]))
 	for part in _parts_of(nodes[index], place):
+		for pm in part.mats:
+			if pm is BaseMaterial3D:
+				if pm.albedo_texture:
+					export_tex_ok += 1
+				else:
+					var tc: String = str(pm.get_meta("code")) if pm.has_meta("code") else "(без кода)"
+					if not tc.begins_with("(без текстуры)"):   # у такого материала картинки и не было
+						export_no_tex[tc] = export_no_tex.get(tc, 0) + 1
 		var key: String = "%d|%s" % [part.mesh.get_instance_id(), w.signature_of(part.mats)]
 		var id := w.add_mesh(key, part.mesh, part.mats)
 		if id >= 0:
@@ -4073,6 +4086,8 @@ func _export_godot(folder: String) -> void:
 	exporting = true
 	await _before_export("Для Годота: готовлю...")
 	var project := folder.get_file()
+	export_no_tex = {}
+	export_tex_ok = 0
 	DirAccess.make_dir_recursive_absolute(folder + "/models")
 	DirAccess.make_dir_recursive_absolute(folder + "/chunks")
 	var files := {}        # ключ вида -> имя файла
@@ -4217,6 +4232,13 @@ func _godot_report(names: Array, chunks: Dictionary, missing_ids: Dictionary, ma
 			var why := "файл модели не прочитан" if m < 0 else "нет описания .ide" if not assets.defs.has(m) else "нет файла .dff/.txd (описание есть: %s)" % assets.defs[m][0]
 			t += "  id %d: %d шт. - %s\n" % [m, missing_ids[m], why]
 		t += "\nКак исправить: в приложении «Добавить ГТА СА (основа)» (папка data с .ide и .img/texdb), потом выгрузить заново.\n"
+	t += "\nТекстуры: материалов с картинкой %d, без картинки (будут белыми/серыми): %d видов\n" % [export_tex_ok, export_no_tex.size()]
+	var codes: Array = export_no_tex.keys()
+	codes.sort_custom(func(a, b): return export_no_tex[a] > export_no_tex[b])
+	for c in codes.slice(0, 200):
+		t += "  %s - %d раз\n" % [c, export_no_tex[c]]
+	if not codes.is_empty():
+		t += "Белыми текстуры остаются, если картинки нет в файлах (нужны .txd / texdb игры): добавь через «ГТА СА (основа)» и выгрузи заново.\n"
 	return t
 
 
