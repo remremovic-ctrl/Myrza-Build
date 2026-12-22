@@ -5184,6 +5184,7 @@ static func _road_samples(r: Dictionary) -> Array:
 	return out
 
 
+var road_filled_note := false
 var road_sampler: Dictionary = {}
 var road_sampler_box := Rect2()
 
@@ -5205,7 +5206,7 @@ func _road_samples_ground() -> Array:
 	if road_sampler.is_empty() or not road_sampler_box.encloses(want):
 		var pad := Vector2(40, 40)
 		road_sampler_box = Rect2(lo - pad, hi - lo + pad * 2.0)
-		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip)
+		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip, 8.0)
 	var ys: Array = []
 	var prev: float = samples[0][0].y
 	for k in samples.size():
@@ -5218,6 +5219,15 @@ func _road_samples_ground() -> Array:
 			h = prev
 		ys.append(h)
 		prev = h
+	# Выбросы (столб, дерево, крыша рядом) убираем медианой по 5 точкам, потом сглаживаем.
+	var med := ys.duplicate()
+	for k in range(1, ys.size() - 1):
+		var win: Array = []
+		for j in range(maxi(0, k - 2), mini(ys.size(), k + 3)):
+			win.append(ys[j])
+		win.sort()
+		med[k] = win[win.size() / 2]
+	ys = med
 	for pass_index in 2:
 		var copy := ys.duplicate()
 		for k in range(1, ys.size() - 1):
@@ -5402,6 +5412,7 @@ func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float
 	if wide.is_empty():
 		return {}
 	var c0 := _road_straighten(wide)
+	_road_normalize_width(wide)
 	length = _road_tile_length(wide, length)
 	parts = _clip_parts(wide, 0, -length, 0.0)
 	if parts.is_empty():
@@ -5462,6 +5473,14 @@ func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float
 	parts = _clip_parts(parts, 2, c_lo, c_hi)
 	if parts.is_empty():
 		return {}
+	# Кусок из «заплаток» с дырами копировать нельзя: дыры повторятся. Тогда строим сплошную полосу той же ширины и с той же текстурой.
+	var coverage := _road_coverage(parts, length, c_lo, c_hi)
+	var filled := false
+	if coverage < 0.88:
+		var solid := _road_solid_strip(parts, length, c_lo, c_hi)
+		if not solid.is_empty():
+			parts = solid
+			filled = true
 	# Продольный профиль и поперечный наклон старой дороги убираем из шаблона («запекаем»):
 	# остаются только форма поперечника (выпуклость, бордюры) и разметка. Высота продолжения берётся с земли.
 	var cc := (c_lo + c_hi) * 0.5
@@ -5525,7 +5544,7 @@ func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float
 		p.arrays[Mesh.ARRAY_VERTEX] = out_v
 		p.xf = Transform3D.IDENTITY
 		p.erase("normals_fixed")
-	return {"parts": parts, "len": length, "w": c_hi - c_lo, "cc": cc, "shift": c0 + cc, "yref": 0.0, "aref": 0.0, "slope": 0.0}
+	return {"parts": parts, "len": length, "w": c_hi - c_lo, "cc": cc, "shift": c0 + cc, "coverage": coverage, "filled": filled, "yref": 0.0, "aref": 0.0, "slope": 0.0}
 
 
 ## Выпрямляет участок дороги позади точки A (x от 0 назад) вдоль её осевой линии: z становится поперёк оси,
@@ -5643,6 +5662,185 @@ static func _road_straighten(parts: Array) -> float:
 	return cs[0]
 
 
+## Края куска дороги бывают рваными (заплатки, разная ширина): приводим ширину к одной (медианной) и ставим ось по центру.
+static func _road_normalize_width(parts: Array) -> void:
+	var nb := 51
+	var rows: Array = []
+	for k in nb:
+		rows.append([INF, -INF])
+	var pts: Array = []
+	for part in parts:
+		for q in _used_points(part):
+			if absf(q.z) < 14.0:
+				pts.append(q)
+	for q in pts:
+		var kk := clampi(int(floor(-q.x)), 0, nb - 1)
+		for kw in range(maxi(0, kk - 2), mini(nb, kk + 3)):
+			rows[kw][0] = minf(rows[kw][0], q.z)
+			rows[kw][1] = maxf(rows[kw][1], q.z)
+	var mid := PackedFloat64Array()
+	var wid := PackedFloat64Array()
+	mid.resize(nb)
+	wid.resize(nb)
+	var valid: Array = []
+	var good: Array = []
+	for k in nb:
+		var w: float = rows[k][1] - rows[k][0]
+		if rows[k][0] < INF and w > 1.5:
+			mid[k] = (rows[k][0] + rows[k][1]) * 0.5
+			wid[k] = w
+			valid.append(w)
+			good.append(k)
+	if valid.size() < 5:
+		return
+	valid.sort()
+	var target: float = valid[valid.size() / 2]
+	var last := -1
+	for k in nb:
+		if good.has(k):
+			if last >= 0 and k - last > 1:
+				for j in range(last + 1, k):
+					var f := float(j - last) / float(k - last)
+					mid[j] = lerpf(mid[last], mid[k], f)
+					wid[j] = lerpf(wid[last], wid[k], f)
+			elif last < 0:
+				for j in k:
+					mid[j] = mid[k]
+					wid[j] = wid[k]
+			last = k
+	for j in range(last + 1, nb):
+		mid[j] = mid[last]
+		wid[j] = wid[last]
+	for part in parts:
+		var vs: PackedVector3Array = part.arrays[Mesh.ARRAY_VERTEX]
+		var out_v := PackedVector3Array()
+		out_v.resize(vs.size())
+		for i in vs.size():
+			var w: Vector3 = part.xf * vs[i]
+			var u := clampf(-w.x, 0.0, nb - 1.001)
+			var ik := int(floor(u))
+			var fr := u - ik
+			var m_here: float = lerpf(mid[ik], mid[ik + 1], fr)
+			var w_here: float = maxf(lerpf(wid[ik], wid[ik + 1], fr), 1.0)
+			out_v[i] = Vector3(w.x, w.y, (w.z - m_here) * (target / w_here))
+		part.arrays[Mesh.ARRAY_VERTEX] = out_v
+		part.xf = Transform3D.IDENTITY
+
+
+## Какая доля площади полосы (x от -length до 0, z от lo до hi) закрыта треугольниками шаблона.
+static func _road_coverage(parts: Array, length: float, lo: float, hi: float) -> float:
+	var nx := maxi(int(ceil(length)), 1)
+	var nz := maxi(int(ceil(hi - lo)), 1)
+	var hit := PackedByteArray()
+	hit.resize(nx * nz)
+	for part in parts:
+		var verts: PackedVector3Array = part.arrays[Mesh.ARRAY_VERTEX]
+		var idx = part.arrays[Mesh.ARRAY_INDEX]
+		var indexed: bool = idx is PackedInt32Array and idx.size() > 0
+		var count: int = idx.size() if indexed else verts.size()
+		var xf: Transform3D = part.xf
+		var t := 0
+		while t + 2 < count:
+			var tri: Array = []
+			for k in 3:
+				var vi: int = idx[t + k] if indexed else t + k
+				var w: Vector3 = xf * verts[vi]
+				tri.append(Vector2(w.x, w.z))
+			t += 3
+			var minx := minf(tri[0].x, minf(tri[1].x, tri[2].x))
+			var maxx := maxf(tri[0].x, maxf(tri[1].x, tri[2].x))
+			var minz := minf(tri[0].y, minf(tri[1].y, tri[2].y))
+			var maxz := maxf(tri[0].y, maxf(tri[1].y, tri[2].y))
+			var ix0 := clampi(int(floor(-maxx / (length / nx) - 0.0)), 0, nx - 1)
+			var ix1 := clampi(int(floor(-minx / (length / nx))), 0, nx - 1)
+			var iz0 := clampi(int(floor((minz - lo) / ((hi - lo) / nz))), 0, nz - 1)
+			var iz1 := clampi(int(floor((maxz - lo) / ((hi - lo) / nz))), 0, nz - 1)
+			for ix in range(ix0, ix1 + 1):
+				for iz in range(iz0, iz1 + 1):
+					if hit[ix * nz + iz] == 1:
+						continue
+					var pt := Vector2(-(ix + 0.5) * (length / nx), lo + (iz + 0.5) * ((hi - lo) / nz))
+					var d1: float = (pt - tri[1]).cross(tri[0] - tri[1])
+					var d2: float = (pt - tri[2]).cross(tri[1] - tri[2])
+					var d3: float = (pt - tri[0]).cross(tri[2] - tri[0])
+					var neg: bool = d1 < 0.0 or d2 < 0.0 or d3 < 0.0
+					var pos: bool = d1 > 0.0 or d2 > 0.0 or d3 > 0.0
+					if not (neg and pos):
+						hit[ix * nz + iz] = 1
+	var n := 0
+	for v in hit:
+		n += v
+	return float(n) / float(nx * nz)
+
+
+## Сплошная полоса: материал берётся от самой большой части шаблона, UV подбираются по её же вершинам (линейно).
+static func _road_solid_strip(parts: Array, length: float, lo: float, hi: float) -> Array:
+	var best: Dictionary = {}
+	var best_n := 0
+	for part in parts:
+		var n: int = (part.arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		if n > best_n and part.arrays[Mesh.ARRAY_TEX_UV] is PackedVector2Array:
+			best_n = n
+			best = part
+	if best.is_empty() or best_n < 3:
+		return []
+	var verts: PackedVector3Array = best.arrays[Mesh.ARRAY_VERTEX]
+	var uvs: PackedVector2Array = best.arrays[Mesh.ARRAY_TEX_UV]
+	if uvs.size() != verts.size():
+		return []
+	# u, v = c0 + c1 * x + c2 * z (метод наименьших квадратов)
+	var m := [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+	var ru := [0.0, 0.0, 0.0]
+	var rv := [0.0, 0.0, 0.0]
+	for i in verts.size():
+		var w: Vector3 = best.xf * verts[i]
+		var row := [1.0, w.x, w.z]
+		for a in 3:
+			for b in 3:
+				m[a][b] += row[a] * row[b]
+			ru[a] += row[a] * uvs[i].x
+			rv[a] += row[a] * uvs[i].y
+	var inv := Basis(Vector3(m[0][0], m[1][0], m[2][0]), Vector3(m[0][1], m[1][1], m[2][1]), Vector3(m[0][2], m[1][2], m[2][2]))
+	if absf(inv.determinant()) < 0.000001:
+		return []
+	inv = inv.inverse()
+	var cu: Vector3 = inv * Vector3(ru[0], ru[1], ru[2])
+	var cv: Vector3 = inv * Vector3(rv[0], rv[1], rv[2])
+	var nsx := maxi(int(ceil(length / 2.0)), 1)
+	var nsz := maxi(int(ceil((hi - lo) / 1.5)), 1)
+	var out_v := PackedVector3Array()
+	var out_uv := PackedVector2Array()
+	var out_i := PackedInt32Array()
+	for ix in nsx + 1:
+		var x := -length + length * float(ix) / nsx
+		for iz in nsz + 1:
+			var z := lo + (hi - lo) * float(iz) / nsz
+			out_v.append(Vector3(x, 0.0, z))
+			out_uv.append(Vector2(cu.x + cu.y * x + cu.z * z, cv.x + cv.y * x + cv.z * z))
+	for ix in nsx:
+		for iz in nsz:
+			var a := ix * (nsz + 1) + iz
+			var b := a + 1
+			var c := a + (nsz + 1)
+			var d := c + 1
+			# Лицом вверх: нормаль первого треугольника должна смотреть в +Y.
+			var n1 := (out_v[c] - out_v[a]).cross(out_v[b] - out_v[a])
+			if n1.y > 0.0:
+				out_i.append_array(PackedInt32Array([a, c, b, b, c, d]))
+			else:
+				out_i.append_array(PackedInt32Array([a, b, c, b, d, c]))
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = out_v
+	arrays[Mesh.ARRAY_TEX_UV] = out_uv
+	arrays[Mesh.ARRAY_INDEX] = out_i
+	var normals := PackedVector3Array()
+	normals.resize(out_v.size())
+	normals.fill(Vector3.UP)
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	return [{"arrays": arrays, "mat": best.mat, "xf": Transform3D.IDENTITY}]
+
+
 ## Длина шаблона, кратная шагу текстуры вдоль дороги: тогда разметка на стыке копий и со старой дорогой совпадает по фазе.
 static func _road_tile_length(parts: Array, default_len: float) -> float:
 	var best: Array = []
@@ -5719,6 +5917,7 @@ func _road_build() -> void:
 			_say("Перед первой точкой нет отмеченной дороги. Нажмите точнее на дорогу, у самого её конца")
 			return
 		template = made.parts
+		road_filled_note = made.get("filled", false)
 		var right := f.cross(Vector3.UP).normalized()
 		road.axis = 0
 		road.flip = false
@@ -5794,7 +5993,8 @@ func _road_build() -> void:
 		_refresh_outliner()
 	else:
 		_append(entry)
-	_say("Дорога построена" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else ""))
+	_say("Дорога построена" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else "") + (". Исходный кусок был с дырами (заплатки): сделана сплошная полоса той же ширины и текстуры" if road_filled_note else ""))
+	road_filled_note = false
 
 
 # ---------- выбор части объекта ----------
@@ -7492,7 +7692,7 @@ func _trace_index_at(cum: PackedFloat32Array, dist: float) -> int:
 
 
 ## Дороги и земля под путём отдельно: быстрый поиск высоты по поверхностям.
-func _trace_sampler2(lo: Vector2, hi: Vector2, skip_index := -1) -> Dictionary:
+func _trace_sampler2(lo: Vector2, hi: Vector2, skip_index := -1, min_extent := 0.0) -> Dictionary:
 	var cell := 16.0
 	var grid := {}
 	var meshes := {}
@@ -7505,6 +7705,8 @@ func _trace_sampler2(lo: Vector2, hi: Vector2, skip_index := -1) -> Dictionary:
 			continue
 		var wb: AABB = node.global_transform * _bounds(node)
 		if wb.end.x < lo.x or wb.position.x > hi.x or wb.end.z < lo.y or wb.position.z > hi.y:
+			continue
+		if min_extent > 0.0 and maxf(wb.size.x, wb.size.z) < min_extent:
 			continue
 		var whole_road: bool = i < objects.size() and objects[i].model >= 0 and trace_models.has(objects[i].model)
 		var parts: Array = []

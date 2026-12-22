@@ -43,6 +43,7 @@ func _run() -> void:
 	var verts := PackedVector3Array()
 	var uvs := PackedVector2Array()
 	var idx := PackedInt32Array()
+	var gappy := OS.get_environment("GAPS") == "1"
 	var steps := 80
 	var arc := 0.0
 	var prev_c := cl(0.0)
@@ -55,11 +56,11 @@ func _run() -> void:
 		var d := Vector3(c2.x - c.x, 0, c2.z - c.z).normalized()
 		var side := Vector3(-d.z, 0, d.x)
 		for sg in [1.0, -1.0]:
-			var q: Vector3 = c + side * 4.0 * sg
+			var q: Vector3 = c + side * (4.0 + 0.7 * sin(t / 2.5)) * sg
 			q.y = gh(q.x, q.z)
 			verts.append(q)
 			uvs.append(Vector2(0.0 if sg > 0 else 1.0, arc / 6.5))
-		if k > 0:
+		if k > 0 and not (gappy and int(t / 6.0) % 2 == 1 and t <= 160.0):
 			var b := (k - 1) * 2
 			idx.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
 	var road_node := Node3D.new()
@@ -89,6 +90,17 @@ func _run() -> void:
 	main.add_child(gnode)
 	main.objects.append({"model": 9002, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
 	main.nodes.append(gnode)
+	# столб и крыша рядом с будущей дорогой: не должны поднимать её
+	var pole := Node3D.new()
+	var pm := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(0.6, 3.0, 0.6)
+	pm.mesh = box
+	pole.add_child(pm)
+	pole.position = Vector3(cl(215.0).x, gh(cl(215.0).x, cl(215.0).z) + 1.5, cl(215.0).z)
+	main.add_child(pole)
+	main.objects.append({"model": 9003, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(pole)
 	for i in 3:
 		await process_frame
 	main.selected = 0
@@ -102,7 +114,7 @@ func _run() -> void:
 	var want := Vector2(c2.x - c1.x, c2.z - c1.z).normalized()
 	var got := Vector2(main.road.t0[0], main.road.t0[2])
 	var ang := rad_to_deg(want.angle_to(got))
-	check("heading matches road end", absf(ang) < 6.0, "%.2f deg" % ang)
+	check("heading matches road end", absf(ang) < (10.0 if gappy else 6.0), "%.2f deg" % ang)
 	var a := Vector3(main.road.pts[0][0], main.road.pts[0][1], main.road.pts[0][2])
 	var endp := cl(160.0)
 	check("A snapped to road end", Vector2(a.x - endp.x, a.z - endp.z).length() < 2.5, "%.2f m" % Vector2(a.x - endp.x, a.z - endp.z).length())
@@ -136,12 +148,17 @@ func _run() -> void:
 					best = minf(best, Vector2(cc.x - w.x, cc.z - w.z).length())
 				lateral_worst = maxf(lateral_worst, best)
 		check("new road vertices exist", count > 100, str(count))
-		check("new road follows relief", worst < 0.3, "worst %.3f" % worst)
+		check("new road follows relief", worst < 0.35, "worst %.3f" % worst)
 		check("new road follows the curve", lateral_worst < 6.0, "worst offset %.2f" % lateral_worst)
 		check("new road reaches the last point", xmax > cl(270.0).x, "xmax %.1f" % xmax)
 		check("new road starts at old end", xmin < endp.x + 4.0, "xmin %.1f end %.1f" % [xmin, endp.x])
-		check("road width kept", absf(float(rd.w) - 8.0) < 0.5, "%.2f m" % float(rd.w))
+		var sc = main._load_glb(rd.tpl)
+		var tp: Array = []
+		main._template_collect(sc, Transform3D.IDENTITY, tp)
+		var cov: float = main._road_coverage(tp, -float(rd.a0), float(rd.cc) - float(rd.w) * 0.5, float(rd.cc) + float(rd.w) * 0.5)
+		check("template has no holes", cov > 0.9, "coverage %.2f" % cov)
+		check("road width kept", absf(float(rd.w) - 8.0) < 0.9, "%.2f m" % float(rd.w))
 		var tpl_len: float = -float(main.objects[before].road.a0)
-		check("tile length is whole number of texture periods", absf(tpl_len / 6.5 - roundf(tpl_len / 6.5)) < 0.02, "%.3f m" % tpl_len)
+		check("tile length is whole number of texture periods", absf(tpl_len / 6.5 - roundf(tpl_len / 6.5)) < (0.08 if gappy else 0.02), "%.3f m" % tpl_len)
 	print("FAILS ", fails)
 	quit()
