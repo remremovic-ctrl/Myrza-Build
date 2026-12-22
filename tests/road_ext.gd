@@ -1,0 +1,147 @@
+extends SceneTree
+var fails := 0
+func check(name: String, ok: bool, info := "") -> void:
+	print(("OK   " if ok else "FAIL ") + name + " " + info)
+	if not ok:
+		fails += 1
+func gh(x: float, z: float) -> float:
+	return 0.04 * x + 4.0 * sin(x / 30.0) + 2.0 * cos(z / 20.0)
+func cl(t: float) -> Vector3:
+	var x := t
+	var z := 30.0 * sin(t / 45.0)
+	return Vector3(x, gh(x, z), z)
+func _mesh_from(verts: PackedVector3Array, idx: PackedInt32Array, uvs: PackedVector2Array, key: String) -> MeshInstance3D:
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var normals := PackedVector3Array()
+	for v in verts:
+		normals.append(Vector3.UP)
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	if uvs.size() == verts.size():
+		arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var m := StandardMaterial3D.new()
+	m.resource_name = key
+	m.set_meta("code", key)
+	mesh.surface_set_material(0, m)
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	return mi
+func _initialize() -> void:
+	_run()
+func _run() -> void:
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	while not main.booted:
+		await process_frame
+	main.start_screen.hide()
+	main._new_map()
+	# дорога t=0..160, ширина 8, текстура повторяется каждые 6.5 м
+	var verts := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var idx := PackedInt32Array()
+	var steps := 80
+	var arc := 0.0
+	var prev_c := cl(0.0)
+	for k in steps + 1:
+		var t := k * 2.0
+		arc += Vector2(cl(t).x - prev_c.x, cl(t).z - prev_c.z).length()
+		prev_c = cl(t)
+		var c := cl(t)
+		var c2 := cl(t + 0.01)
+		var d := Vector3(c2.x - c.x, 0, c2.z - c.z).normalized()
+		var side := Vector3(-d.z, 0, d.x)
+		for sg in [1.0, -1.0]:
+			var q: Vector3 = c + side * 4.0 * sg
+			q.y = gh(q.x, q.z)
+			verts.append(q)
+			uvs.append(Vector2(0.0 if sg > 0 else 1.0, arc / 6.5))
+		if k > 0:
+			var b := (k - 1) * 2
+			idx.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
+	var road_node := Node3D.new()
+	road_node.add_child(_mesh_from(verts, idx, uvs, "road_asph|test"))
+	main.add_child(road_node)
+	main.objects.append({"model": 9001, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(road_node)
+	# рельеф: сетка 4 м, чуть ниже дороги
+	var gv := PackedVector3Array()
+	var gi := PackedInt32Array()
+	var nx := 90
+	var nz := 50
+	for ix in nx + 1:
+		for iz in nz + 1:
+			var x := -20.0 + ix * 4.0
+			var z := -100.0 + iz * 4.0
+			gv.append(Vector3(x, gh(x, z) - 0.02, z))
+	for ix in nx:
+		for iz in nz:
+			var a := ix * (nz + 1) + iz
+			var b := a + 1
+			var c := a + (nz + 1)
+			var d := c + 1
+			gi.append_array(PackedInt32Array([a, c, b, b, c, d]))
+	var gnode := Node3D.new()
+	gnode.add_child(_mesh_from(gv, gi, PackedVector2Array(), "grass|test"))
+	main.add_child(gnode)
+	main.objects.append({"model": 9002, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(gnode)
+	for i in 3:
+		await process_frame
+	main.selected = 0
+	main._road_begin()
+	check("road mode started", main.road_mode)
+	var tap := cl(151.0)
+	main._road_add_point(tap)
+	check("heading detected", main.road.has("det_axis") and main.road.get("det_sure", false), str(main.road.get("det_sure")))
+	var c2 := cl(160.01)
+	var c1 := cl(160.0)
+	var want := Vector2(c2.x - c1.x, c2.z - c1.z).normalized()
+	var got := Vector2(main.road.t0[0], main.road.t0[2])
+	var ang := rad_to_deg(want.angle_to(got))
+	check("heading matches road end", absf(ang) < 6.0, "%.2f deg" % ang)
+	var a := Vector3(main.road.pts[0][0], main.road.pts[0][1], main.road.pts[0][2])
+	var endp := cl(160.0)
+	check("A snapped to road end", Vector2(a.x - endp.x, a.z - endp.z).length() < 2.5, "%.2f m" % Vector2(a.x - endp.x, a.z - endp.z).length())
+	check("A height on road", absf(a.y - endp.y) < 0.3, "%.3f" % (a.y - endp.y))
+	for t in [190.0, 230.0, 275.0]:
+		var p := cl(t)
+		main._road_add_point(Vector3(p.x, p.y - 0.02, p.z))
+	var before: int = main.objects.size()
+	main._road_build()
+	check("road built", main.objects.size() == before + 1 and not main.road_mode, "%d -> %d" % [before, main.objects.size()])
+	if main.objects.size() == before + 1:
+		var rd: Dictionary = main.objects[before].road
+		var node: Node3D = main.nodes[before]
+		var worst := 0.0
+		var count := 0
+		var lateral_worst := 0.0
+		var xmax := -INF
+		var xmin := INF
+		for mi in main._meshes_of(node):
+			var vs: PackedVector3Array = mi.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+			for v in vs:
+				var w: Vector3 = mi.global_transform * v
+				var er := absf(w.y - gh(w.x, w.z) - 0.01)
+				worst = maxf(worst, er)
+				count += 1
+				xmax = maxf(xmax, w.x)
+				xmin = minf(xmin, w.x)
+				var best := INF
+				for k in range(1500, 2900):
+					var cc := cl(k * 0.1)
+					best = minf(best, Vector2(cc.x - w.x, cc.z - w.z).length())
+				lateral_worst = maxf(lateral_worst, best)
+		check("new road vertices exist", count > 100, str(count))
+		check("new road follows relief", worst < 0.3, "worst %.3f" % worst)
+		check("new road follows the curve", lateral_worst < 6.0, "worst offset %.2f" % lateral_worst)
+		check("new road reaches the last point", xmax > cl(270.0).x, "xmax %.1f" % xmax)
+		check("new road starts at old end", xmin < endp.x + 4.0, "xmin %.1f end %.1f" % [xmin, endp.x])
+		check("road width kept", absf(float(rd.w) - 8.0) < 0.5, "%.2f m" % float(rd.w))
+		var tpl_len: float = -float(main.objects[before].road.a0)
+		check("tile length is whole number of texture periods", absf(tpl_len / 6.5 - roundf(tpl_len / 6.5)) < 0.02, "%.3f m" % tpl_len)
+	print("FAILS ", fails)
+	quit()
