@@ -4999,6 +4999,8 @@ func _road_undo_point() -> void:
 	if road.get("pending", false):
 		if not road.pts.is_empty():
 			road.pts.pop_back()
+			road.erase("tend")
+			road.erase("wb")
 			_road_preview()
 	elif road.pts.size() > 1 and not (objects[road_src].has("road") and road.pts.size() <= objects[road_src].road.pts.size()):
 		road.pts.pop_back()
@@ -5024,10 +5026,20 @@ func _road_add(screen: Vector2) -> void:
 	if point == null:
 		_say("Мимо земли")
 		return
-	_road_add_point(point)
+	_road_add_point(point, _object_at(screen))
 
 
-func _road_add_point(point: Vector3) -> void:
+func _road_add_point(point: Vector3, hit_index := -1) -> void:
+	# Конец пути на конце другой дороги: стыкуемся с ней по направлению, ширине и высоте.
+	if road.get("pending", false) and road.pts.size() >= 2 and hit_index >= 0 and hit_index != road_src and not objects[hit_index].has("road"):
+		var tdet := _road_detect(hit_index, point)
+		if not tdet.is_empty() and tdet.sure and Vector2(tdet.a.x - point.x, tdet.a.z - point.z).length() < 25.0:
+			road.pts.append([tdet.a.x, tdet.a.y, tdet.a.z])
+			road["tend"] = [-tdet.f.x, 0.0, -tdet.f.z]
+			road["wb"] = tdet.width
+			_say("Конец соединён с дорогой: направление, ширина и высота совпадут. Нажмите «Построить».")
+			_road_preview()
+			return
 	road.pts.append([point.x, point.y, point.z])
 	if road.get("pending", false) and road.pts.size() == 1:
 		# Направление и конец дороги берём у самой дороги, а не гадаем по второму нажатию.
@@ -5039,6 +5051,7 @@ func _road_add_point(point: Vector3) -> void:
 			road.t0 = [det.f.x, 0.0, det.f.z]
 			road["det_axis"] = [det.f.x, det.f.z]
 			road["det_sure"] = det.sure
+			road["wa"] = det.width
 			_say("Дорога: направление и конец взяты у самой дороги. Теперь нажимайте на землю, куда вести (можно несколько точек), потом «Построить»." if det.sure else "Дорога: направление найдено. Нажмите на землю в сторону продолжения.")
 	elif road.get("pending", false) and road.pts.size() == 2:
 		var dir: Vector3 = Vector3(point.x - road.pts[0][0], 0.0, point.z - road.pts[0][2])
@@ -5064,12 +5077,21 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 		return {}
 	var node: Node3D = nodes[index]
 	var pts := PackedVector3Array()
-	for p in _kept_parts(node, road_keep):
-		var xf: Transform3D = node.global_transform * p.xf
-		for w in _used_points({"arrays": p.arrays, "xf": xf}):
-			if Vector2(w.x - tap.x, w.z - tap.z).length() < 30.0:
-				pts.append(w)
-	if pts.size() < 8:
+	var kept := _kept_parts(node, road_keep)
+	var found := false
+	for attempt in 2:
+		for p in kept:
+			var xf: Transform3D = node.global_transform * p.xf
+			for w in _used_points({"arrays": p.arrays, "xf": xf}):
+				if Vector2(w.x - tap.x, w.z - tap.z).length() < 30.0:
+					pts.append(w)
+		if pts.size() >= 8:
+			found = true
+			break
+		# У другой дороги материалы могут называться иначе: берём всё, что похоже на асфальт.
+		kept = _kept_parts(node, []).filter(func(p): return _trace_is_road_key(_mat_key(p.mat)))
+		pts = PackedVector3Array()
+	if not found:
 		return {}
 	var stride := maxi(1, pts.size() / 4000)
 	var c := Vector2.ZERO
@@ -5145,7 +5167,18 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 	var gy := _ground_at(a.x, a.z, tap.y + 3.0, {})
 	if gy > -INF:
 		a.y = gy
-	return {"f": Vector3(axis.x, 0.0, axis.y), "a": a, "sure": sure}
+	# Ширина у самого конца (последние 3 м): по ней новая дорога стыкуется без ступеньки.
+	var end_here := (a.x - tap.x) * axis.x + (a.z - tap.z) * axis.y if sure else 0.0
+	var w_lo := INF
+	var w_hi := -INF
+	for k in range(0, pts.size(), stride):
+		var d := Vector2(pts[k].x, pts[k].z) - tap2
+		var sa := d.dot(axis)
+		if sa > end_here - 3.0 and sa < end_here + 0.5 and absf(d.dot(side) - offset) < 9.0:
+			w_lo = minf(w_lo, d.dot(side))
+			w_hi = maxf(w_hi, d.dot(side))
+	var width := (w_hi - w_lo) if w_hi > w_lo else 0.0
+	return {"f": Vector3(axis.x, 0.0, axis.y), "a": a, "sure": sure, "width": width}
 
 
 static func _road_points(r: Dictionary) -> Array:
@@ -5166,6 +5199,8 @@ static func _road_samples(r: Dictionary) -> Array:
 		var tangent := start
 		if i == pts.size() - 1:
 			tangent = (pts[i] - pts[i - 1]).normalized()
+			if r.has("tend"):
+				tangent = Vector3(r.tend[0], r.tend[1], r.tend[2]).normalized()
 		elif i > 0:
 			tangent = (pts[i + 1] - pts[i - 1]).normalized()
 		var length_in: float = pts[i].distance_to(pts[i - 1]) / 3.0 if i > 0 else 0.0
@@ -5219,6 +5254,8 @@ func _road_samples_ground() -> Array:
 			h = prev
 		ys.append(h)
 		prev = h
+	if road.has("tend"):
+		ys[ys.size() - 1] = (road.pts[road.pts.size() - 1][1] as float)
 	# Выбросы (столб, дерево, крыша рядом) убираем медианой по 5 точкам, потом сглаживаем.
 	var med := ys.duplicate()
 	for k in range(1, ys.size() - 1):
@@ -5232,6 +5269,16 @@ func _road_samples_ground() -> Array:
 		var copy := ys.duplicate()
 		for k in range(1, ys.size() - 1):
 			ys[k] = (copy[k - 1] + copy[k] * 2.0 + copy[k + 1]) * 0.25
+	if road.has("tend"):
+		# Высота конца = высота дороги, к которой стыкуемся; поправка плавно уходит за ~14 м.
+		var target_y: float = road.pts[road.pts.size() - 1][1]
+		var delta: float = target_y - ys[ys.size() - 1]
+		var run := 0.0
+		for k in range(ys.size() - 1, -1, -1):
+			if k < ys.size() - 1:
+				run += (samples[k][0] as Vector3).distance_to(samples[k + 1][0])
+			var wgt := 1.0 - clampf(run / 14.0, 0.0, 1.0)
+			ys[k] += delta * wgt * wgt * (3.0 - 2.0 * wgt)
 	for k in samples.size():
 		samples[k][0].y = ys[k]
 	# Поперечный наклон: дорога ложится на землю не только вдоль, но и поперёк (виражи, склон).
@@ -5346,6 +5393,16 @@ static func _road_at(samples: Array, cum: PackedFloat64Array, d: float) -> Array
 	return [p, t.normalized(), bank]
 
 
+## Ширина плавно переходит от ширины старой дороги в начале к ширине нашей (или к ширине дороги, с которой стыкуемся в конце).
+static func _road_width_scale(r: Dictionary, d: float, along: float) -> float:
+	var ra: float = r.get("ra", 1.0)
+	var rb: float = r.get("rb", 1.0)
+	var span := along if r.has("tend") else minf(25.0, along)
+	var k := clampf(d / maxf(span, 0.1), 0.0, 1.0)
+	k = k * k * (3.0 - 2.0 * k)
+	return lerpf(ra, rb, k)
+
+
 ## Настоящая дорога: копии самого куска (с разметкой) друг за другом, каждая изгибается по кривой.
 static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, centre: Vector3) -> ArrayMesh:
 	var cum := PackedFloat64Array()
@@ -5385,9 +5442,11 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 				for v in tri:
 					var p: Vector3 = v[0]
 					var s: float = ((r.a1 - p[axis]) if flip else (p[axis] - r.a0)) * sc
-					var at := _road_at(samples, cum, minf((i * piece + s) * stretch, along))
+					var dist := minf((i * piece + s) * stretch, along)
+					var at := _road_at(samples, cum, dist)
 					var right: Vector3 = at[1].cross(Vector3.UP).normalized()
-					var lateral: float = (p[cross] - r.cc) * sc * r["as"]
+					var ws := _road_width_scale(r, dist, along)
+					var lateral: float = (p[cross] - r.cc) * sc * r["as"] * ws
 					var world: Vector3 = at[0] + right * lateral + Vector3(0, at[2] * lateral, 0) + Vector3(0, (p.y - (r.yref + r.get("slope", 0.0) * (p[axis] - r.get("aref", 0.0)))) * sc + 0.03, 0)
 					st.set_color(v[2])
 					st.set_uv(v[1])
@@ -5930,6 +5989,8 @@ func _road_build() -> void:
 		road.sc = 1.0
 		road["as"] = 1.0
 		road.w = made.w
+		road["ra"] = clampf(float(road.get("wa", 0.0)) / maxf(float(made.w), 0.1), 0.5, 2.0) if float(road.get("wa", 0.0)) > 1.0 else 1.0
+		road["rb"] = clampf(float(road.get("wb", 0.0)) / maxf(float(made.w), 0.1), 0.5, 2.0) if road.has("tend") and float(road.get("wb", 0.0)) > 1.0 else 1.0
 		road.pts[0] = [a_point.x + right.x * made.shift, a_point.y, a_point.z + right.z * made.shift]
 		DirAccess.make_dir_recursive_absolute("user://roads")
 		var tpl_path := "user://roads/piece_%d.glb" % Time.get_ticks_msec()

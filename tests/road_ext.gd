@@ -160,5 +160,85 @@ func _run() -> void:
 		check("road width kept", absf(float(rd.w) - 8.0) < 0.9, "%.2f m" % float(rd.w))
 		var tpl_len: float = -float(main.objects[before].road.a0)
 		check("tile length is whole number of texture periods", absf(tpl_len / 6.5 - roundf(tpl_len / 6.5)) < (0.08 if gappy else 0.02), "%.3f m" % tpl_len)
+	await _connect_test(main)
 	print("FAILS ", fails)
 	quit()
+
+
+func _connect_test(main) -> void:
+	# вторая дорога (уже, 6 м) продолжает кривую с t=300; новая дорога должна состыковаться с ней
+	var verts := PackedVector3Array()
+	var uvs := PackedVector2Array()
+	var idx := PackedInt32Array()
+	var arc := 0.0
+	var prev_c := cl(300.0)
+	for k in 41:
+		var t := 300.0 + k * 2.0
+		arc += Vector2(cl(t).x - prev_c.x, cl(t).z - prev_c.z).length()
+		prev_c = cl(t)
+		var c := cl(t)
+		var c2 := cl(t + 0.01)
+		var d := Vector3(c2.x - c.x, 0, c2.z - c.z).normalized()
+		var side := Vector3(-d.z, 0, d.x)
+		for sg in [1.0, -1.0]:
+			var q: Vector3 = c + side * 3.0 * sg
+			q.y = gh(q.x, q.z)
+			verts.append(q)
+			uvs.append(Vector2(0.0 if sg > 0 else 1.0, arc / 6.5))
+		if k > 0:
+			var b := (k - 1) * 2
+			idx.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
+	var node := Node3D.new()
+	node.add_child(_mesh_from(verts, idx, uvs, "road_asph|test"))
+	main.add_child(node)
+	main.objects.append({"model": 9005, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
+	main.nodes.append(node)
+	var target_index: int = main.nodes.size() - 1
+	for i in 3:
+		await process_frame
+	main.selected = 0
+	main._road_begin()
+	main._road_add_point(cl(151.0))
+	var p1 := cl(230.0)
+	main._road_add_point(Vector3(p1.x, p1.y - 0.02, p1.z))
+	var tap := cl(306.0)
+	main._road_add_point(Vector3(tap.x, tap.y, tap.z), target_index)
+	check("end snapped to the other road", main.road.has("tend"), "")
+	if not main.road.has("tend"):
+		return
+	var b: Array = main.road.pts[main.road.pts.size() - 1]
+	var want_b := cl(300.0)
+	check("B at the other road end", Vector2(b[0] - want_b.x, b[2] - want_b.z).length() < 2.5, "%.2f m" % Vector2(b[0] - want_b.x, b[2] - want_b.z).length())
+	var h0 := cl(300.0)
+	var h1 := cl(300.01)
+	var arrive := Vector2(h1.x - h0.x, h1.z - h0.z).normalized()
+	var got := Vector2(main.road.tend[0], main.road.tend[2])
+	check("arrival direction along the other road", rad_to_deg(absf(arrive.angle_to(got))) < 10.0, "%.2f deg" % rad_to_deg(absf(arrive.angle_to(got))))
+	check("widths measured", absf(float(main.road.wa) - 8.0) < 1.5 and absf(float(main.road.wb) - 6.0) < 1.5, "%s %s" % [main.road.wa, main.road.wb])
+	var before: int = main.objects.size()
+	main._road_build()
+	check("connected road built", main.objects.size() == before + 1, "")
+	if main.objects.size() != before + 1:
+		return
+	var rd: Dictionary = main.objects[before].road
+	check("width ratios", rd.ra > 0.8 and rd.ra < 1.25 and rd.rb > 0.6 and rd.rb < 0.9, "%.2f %.2f" % [rd.ra, rd.rb])
+	var mesh_node: Node3D = main.nodes[before]
+	var smp: Array = main._road_samples_ground()
+	var last_p: Vector3 = smp[smp.size() - 1][0]
+	var near_end_half := 0.0
+	var near_end_count := 0
+	var end_y_err := 0.0
+	for mi in main._meshes_of(mesh_node):
+		var vs: PackedVector3Array = mi.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+		for v in vs:
+			var w: Vector3 = mi.global_transform * v
+			if Vector2(w.x - last_p.x, w.z - last_p.z).length() < 6.0:
+				var best := INF
+				for sm in smp:
+					best = minf(best, Vector2(sm[0].x - w.x, sm[0].z - w.z).length())
+				near_end_half = maxf(near_end_half, best)
+				near_end_count += 1
+			if Vector2(w.x - last_p.x, w.z - last_p.z).length() < 3.0:
+				end_y_err = maxf(end_y_err, absf(w.y - gh(w.x, w.z) - 0.01))
+	check("end width matches the other road", near_end_count > 0 and near_end_half < 3.7 and near_end_half > 2.4, "half %.2f (%d verts)" % [near_end_half, near_end_count])
+	check("end height matches the other road", end_y_err < 0.45, "%.3f" % end_y_err)
