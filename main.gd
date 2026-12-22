@@ -1106,10 +1106,15 @@ func _limit_range(mi: MeshInstance3D) -> void:
 
 func _load_next_model() -> void:
 	var model: int = pending.pop_front()
+	_fill_model(model, waiting.get(model, []))
+	waiting.erase(model)
+
+
+func _fill_model(model: int, holders: Array) -> void:
 	var mesh := assets.get_mesh(model)
 	if mesh == null:
 		return
-	for holder in waiting.get(model, []):
+	for holder in holders:
 		if not is_instance_valid(holder):
 			continue
 		for child in holder.get_children():
@@ -1123,7 +1128,39 @@ func _load_next_model() -> void:
 			_apply_look(holder, holder.get_meta("look_o"))
 		if holder.has_meta("bounds"):
 			holder.remove_meta("bounds")
-	waiting.erase(model)
+
+
+## Дорога может идти туда, где модели ещё не подгружены (камера далеко): грузим всё в полосе вокруг неё сразу.
+func _ensure_models_in_rect(lo: Vector2, hi: Vector2, margin := 120.0) -> int:
+	var by_model := {}
+	for i in mini(objects.size(), nodes.size()):
+		var model: int = objects[i].model
+		if model < 0:
+			continue
+		var node: Node3D = nodes[i]
+		var is_stub := node.get_child_count() == 0
+		for c in node.get_children():
+			if c.has_meta("placeholder"):
+				is_stub = true
+				break
+		if not is_stub:
+			continue
+		if node.position.x < lo.x - margin or node.position.x > hi.x + margin or node.position.z < lo.y - margin or node.position.z > hi.y + margin:
+			continue
+		if not by_model.has(model):
+			by_model[model] = []
+		by_model[model].append(node)
+	var loaded := 0
+	for model in by_model:
+		_fill_model(model, by_model[model])
+		pending.erase(model)
+		waiting.erase(model)
+		loaded += 1
+		if loaded >= 80:
+			break
+	if loaded > 0:
+		stream_dirty = true
+	return loaded
 
 
 ## Перед экспортом нужны все модели карты.
@@ -4770,6 +4807,7 @@ func _build_road_ui(layer: CanvasLayer) -> void:
 	_button(row, "Построить", _road_build)
 	_button(row, "Назад", _road_undo_point)
 	_button(row, "Отмена", _road_cancel)
+	road_tex_button = _button(row, "Текстура: от начала", _road_toggle_tex)
 	layer.add_child(road_bar)
 	var m := StandardMaterial3D.new()
 	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -4781,6 +4819,16 @@ func _build_road_ui(layer: CanvasLayer) -> void:
 
 
 var road_template: Array = []
+var road_tex_button: Button
+
+
+func _road_toggle_tex() -> void:
+	if not road.has("tend"):
+		_say("Текстуру можно взять от конца, если последней точкой нажать на конец другой дороги")
+		return
+	road["tex_end"] = not road.get("tex_end", false)
+	road_tex_button.text = "Текстура: от конца" if road.tex_end else "Текстура: от начала"
+	_say("Текстура и профиль дороги будут взяты " + ("от дороги, к которой стыкуемся" if road.tex_end else "от дороги, с которой начали"))
 
 
 ## Обрезает части модели до полосы lo..hi вдоль оси axis (вершины переводятся в координаты объекта).
@@ -4980,6 +5028,8 @@ func _road_begin_go() -> void:
 		road = {"pending": true, "pts": [], "t0": [1.0, 0.0, 0.0], "w": 8.0, "tpl": ""}
 	road_mode = true
 	road_sampler = {}
+	if road_tex_button:
+		road_tex_button.text = "Текстура: от начала"
 	road_bar.visible = true
 	_road_preview()
 	if road.get("pending", false):
@@ -5037,6 +5087,7 @@ func _road_add_point(point: Vector3, hit_index := -1) -> void:
 			road.pts.append([tdet.a.x, tdet.a.y, tdet.a.z])
 			road["tend"] = [-tdet.f.x, 0.0, -tdet.f.z]
 			road["wb"] = tdet.width
+			road["tgt"] = hit_index
 			_say("Конец соединён с дорогой: направление, ширина и высота совпадут. Нажмите «Построить».")
 			_road_preview()
 			return
@@ -5164,20 +5215,41 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 				end_s = maxf(end_s, d.dot(axis))
 		if end_s > 0.3 and end_s < 30.0:
 			a = Vector3(tap.x + axis.x * end_s, tap.y, tap.z + axis.y * end_s)
+	# Ширина по участкам в метр длиной, от самого конца назад. У заплаток конец заострён:
+	# стыкуемся там, где дорога уже полной ширины (чуть назад от кончика), и берём полную ширину.
+	var end_here := (a.x - tap.x) * axis.x + (a.z - tap.z) * axis.y if sure else 0.0
+	var wins: Array = []
+	for sb in range(0, 17):
+		var w_lo := INF
+		var w_hi := -INF
+		for k in range(0, pts.size(), stride):
+			var d := Vector2(pts[k].x, pts[k].z) - tap2
+			var sa := d.dot(axis)
+			if sa <= end_here - sb + 0.001 and sa > end_here - sb - 1.5 and absf(d.dot(side) - offset) < 9.0:
+				w_lo = minf(w_lo, d.dot(side))
+				w_hi = maxf(w_hi, d.dot(side))
+		wins.append((w_hi - w_lo) if w_hi > w_lo else 0.0)
+	var far: Array = []
+	for sb in range(4, 17):
+		if wins[sb] > 1.0:
+			far.append(wins[sb])
+	far.sort()
+	var width := 0.0
+	var back := 0.0
+	if far.size() >= 3:
+		width = far[far.size() / 2]
+		if sure:
+			for sb in range(0, 17):
+				if wins[sb] >= 0.9 * width:
+					back = float(sb)
+					break
+	elif wins[0] > 0.0:
+		width = wins[0]
+	if back > 0.5:
+		a = Vector3(a.x - axis.x * back, a.y, a.z - axis.y * back)
 	var gy := _ground_at(a.x, a.z, tap.y + 3.0, {})
 	if gy > -INF:
 		a.y = gy
-	# Ширина у самого конца (последние 3 м): по ней новая дорога стыкуется без ступеньки.
-	var end_here := (a.x - tap.x) * axis.x + (a.z - tap.z) * axis.y if sure else 0.0
-	var w_lo := INF
-	var w_hi := -INF
-	for k in range(0, pts.size(), stride):
-		var d := Vector2(pts[k].x, pts[k].z) - tap2
-		var sa := d.dot(axis)
-		if sa > end_here - 3.0 and sa < end_here + 0.5 and absf(d.dot(side) - offset) < 9.0:
-			w_lo = minf(w_lo, d.dot(side))
-			w_hi = maxf(w_hi, d.dot(side))
-	var width := (w_hi - w_lo) if w_hi > w_lo else 0.0
 	return {"f": Vector3(axis.x, 0.0, axis.y), "a": a, "sure": sure, "width": width}
 
 
@@ -5240,19 +5312,26 @@ func _road_samples_ground() -> Array:
 	var want := Rect2(lo, hi - lo)
 	if road_sampler.is_empty() or not road_sampler_box.encloses(want):
 		var pad := Vector2(40, 40)
+		_ensure_models_in_rect(lo - pad, hi + pad)
 		road_sampler_box = Rect2(lo - pad, hi - lo + pad * 2.0)
 		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip, 8.0)
 	var ys: Array = []
 	var prev: float = samples[0][0].y
+	var prev2 := prev
 	for k in samples.size():
 		var p: Vector3 = samples[k][0]
 		if k == 0:
 			ys.append(prev)
 			continue
-		var h: float = _trace_h2(road_sampler, p.x, p.z, prev + 2.5, 0)
+		# На подъёме земля впереди выше: ищем от предсказанной высоты (по тренду), а не от предыдущей.
+		var pred: float = prev + clampf(prev - prev2, -3.0, 3.0)
+		var h: float = _trace_h2(road_sampler, p.x, p.z, pred + 2.5, 0)
+		if is_nan(h):
+			h = _trace_h2(road_sampler, p.x, p.z, pred + 9.0, 0)
 		if is_nan(h):
 			h = prev
 		ys.append(h)
+		prev2 = prev
 		prev = h
 	if road.has("tend"):
 		ys[ys.size() - 1] = (road.pts[road.pts.size() - 1][1] as float)
@@ -5414,6 +5493,7 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 	var axis := int(r.axis)
 	var cross := 2 - axis
 	var flip: bool = r.flip
+	var rev: bool = r.get("rev", false)   # шаблон взят у дороги на конце: кладём копии от конца к началу
 	var sc: float = r.sc
 	var piece: float = (r.a1 - r.a0) * sc
 	var mesh := ArrayMesh.new()
@@ -5435,18 +5515,20 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 				var first_d := INF
 				for v in tri:
 					var pp: Vector3 = v[0]
-					var ss: float = ((r.a1 - pp[axis]) if flip else (pp[axis] - r.a0)) * sc
+					var ss: float = ((r.a1 - pp[axis]) if (flip or rev) else (pp[axis] - r.a0)) * sc
 					first_d = minf(first_d, i * piece + ss)
 				if first_d > along - 0.001 and i > 0:
 					continue
 				for v in tri:
 					var p: Vector3 = v[0]
-					var s: float = ((r.a1 - p[axis]) if flip else (p[axis] - r.a0)) * sc
+					var s: float = ((r.a1 - p[axis]) if (flip or rev) else (p[axis] - r.a0)) * sc
 					var dist := minf((i * piece + s) * stretch, along)
+					if rev:
+						dist = along - dist
 					var at := _road_at(samples, cum, dist)
 					var right: Vector3 = at[1].cross(Vector3.UP).normalized()
 					var ws := _road_width_scale(r, dist, along)
-					var lateral: float = (p[cross] - r.cc) * sc * r["as"] * ws
+					var lateral: float = (p[cross] - r.cc) * sc * r["as"] * ws * (-1.0 if rev else 1.0)
 					var world: Vector3 = at[0] + right * lateral + Vector3(0, at[2] * lateral, 0) + Vector3(0, (p.y - (r.yref + r.get("slope", 0.0) * (p[axis] - r.get("aref", 0.0)))) * sc + 0.03, 0)
 					st.set_color(v[2])
 					st.set_uv(v[1])
@@ -5458,20 +5540,28 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 
 ## Берёт у выбранного объекта участок дороги ПЕРЕД точкой A (длиной length метров вдоль направления f)
 ## и переводит его в систему дороги: x вдоль, y высота от A, z поперёк. Ширину находит сам.
+## Части объекта, отмеченные как дорога; если у этого объекта такие материалы не отмечены, берём всё похожее на асфальт.
+func _road_parts_of(node: Node) -> Array:
+	var kept := _kept_parts(node, road_keep)
+	if kept.is_empty():
+		kept = _kept_parts(node, []).filter(func(p): return _trace_is_road_key(_mat_key(p.mat)))
+	return kept
+
+
 func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float) -> Dictionary:
 	var node: Node3D = nodes[index]
 	var r := f.cross(Vector3.UP).normalized()
 	var bas := Basis(f, Vector3.UP, r).transposed()
 	var m := Transform3D(bas, -(bas * a_point))
 	var parts: Array = []
-	for p in _kept_parts(node, road_keep):
+	for p in _road_parts_of(node):
 		parts.append({"arrays": p.arrays, "mat": p.mat, "xf": m * node.global_transform * p.xf})
 	# Берём запас в 50 м, выпрямляем дорогу по её же осевой линии (повороты, дуги), потом режем по шагу текстуры.
 	var wide := _clip_parts(parts, 0, -50.0, 0.5)
 	if wide.is_empty():
 		return {}
 	var c0 := _road_straighten(wide)
-	_road_normalize_width(wide)
+	var spread := _road_normalize_width(wide)
 	length = _road_tile_length(wide, length)
 	parts = _clip_parts(wide, 0, -length, 0.0)
 	if parts.is_empty():
@@ -5535,7 +5625,8 @@ func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float
 	# Кусок из «заплаток» с дырами копировать нельзя: дыры повторятся. Тогда строим сплошную полосу той же ширины и с той же текстурой.
 	var coverage := _road_coverage(parts, length, c_lo, c_hi)
 	var filled := false
-	if coverage < 0.88:
+	# Рваные края (заплатки, заострённые концы) или дыры копировать нельзя: тогда строим ровную сплошную полосу.
+	if coverage < 0.97 or spread > 0.10:
 		var solid := _road_solid_strip(parts, length, c_lo, c_hi)
 		if not solid.is_empty():
 			parts = solid
@@ -5722,7 +5813,7 @@ static func _road_straighten(parts: Array) -> float:
 
 
 ## Края куска дороги бывают рваными (заплатки, разная ширина): приводим ширину к одной (медианной) и ставим ось по центру.
-static func _road_normalize_width(parts: Array) -> void:
+static func _road_normalize_width(parts: Array) -> float:
 	var nb := 51
 	var rows: Array = []
 	for k in nb:
@@ -5751,9 +5842,10 @@ static func _road_normalize_width(parts: Array) -> void:
 			valid.append(w)
 			good.append(k)
 	if valid.size() < 5:
-		return
+		return 0.0
 	valid.sort()
 	var target: float = valid[valid.size() / 2]
+	var spread: float = (valid[mini(valid.size() - 1, int(valid.size() * 0.9))] - valid[int(valid.size() * 0.1)]) / maxf(target, 0.1)
 	var last := -1
 	for k in nb:
 		if good.has(k):
@@ -5784,6 +5876,7 @@ static func _road_normalize_width(parts: Array) -> void:
 			out_v[i] = Vector3(w.x, w.y, (w.z - m_here) * (target / w_here))
 		part.arrays[Mesh.ARRAY_VERTEX] = out_v
 		part.xf = Transform3D.IDENTITY
+	return spread
 
 
 ## Какая доля площади полосы (x от -length до 0, z от lo до hi) закрыта треугольниками шаблона.
@@ -5975,23 +6068,36 @@ func _road_build() -> void:
 		if made.is_empty():
 			_say("Перед первой точкой нет отмеченной дороги. Нажмите точнее на дорогу, у самого её конца")
 			return
-		template = made.parts
-		road_filled_note = made.get("filled", false)
 		var right := f.cross(Vector3.UP).normalized()
+		road.pts[0] = [a_point.x + right.x * made.shift, a_point.y, a_point.z + right.z * made.shift]
+		var tm := made
+		road.erase("rev")
+		if road.has("tend") and road.get("tex_end", false) and road.has("tgt") and int(road.tgt) < nodes.size():
+			var bpt := Vector3(road.pts.back()[0], road.pts.back()[1], road.pts.back()[2])
+			var fo := Vector3(-road.tend[0], 0.0, -road.tend[2]).normalized()
+			var made2 := _road_make_template(int(road.tgt), bpt, fo, 20.0)
+			if made2.is_empty():
+				_say("У дороги на конце не нашёл кусок для текстуры, беру от начала")
+			else:
+				tm = made2
+				road["rev"] = true
+				var rb_vec := fo.cross(Vector3.UP).normalized()
+				road.pts[road.pts.size() - 1] = [bpt.x + rb_vec.x * made2.shift, bpt.y, bpt.z + rb_vec.z * made2.shift]
+		template = tm.parts
+		road_filled_note = tm.get("filled", false)
 		road.axis = 0
 		road.flip = false
-		road.a0 = -float(made.get("len", 20.0))
+		road.a0 = -float(tm.get("len", 20.0))
 		road.a1 = 0.0
-		road.cc = made.cc
-		road.yref = made.yref
-		road.aref = made.aref
-		road.slope = made.slope
+		road.cc = tm.cc
+		road.yref = tm.yref
+		road.aref = tm.aref
+		road.slope = tm.slope
 		road.sc = 1.0
 		road["as"] = 1.0
-		road.w = made.w
-		road["ra"] = clampf(float(road.get("wa", 0.0)) / maxf(float(made.w), 0.1), 0.5, 2.0) if float(road.get("wa", 0.0)) > 1.0 else 1.0
-		road["rb"] = clampf(float(road.get("wb", 0.0)) / maxf(float(made.w), 0.1), 0.5, 2.0) if road.has("tend") and float(road.get("wb", 0.0)) > 1.0 else 1.0
-		road.pts[0] = [a_point.x + right.x * made.shift, a_point.y, a_point.z + right.z * made.shift]
+		road.w = tm.w
+		road["ra"] = clampf(float(road.get("wa", 0.0)) / maxf(float(tm.w), 0.1), 0.5, 2.0) if float(road.get("wa", 0.0)) > 1.0 else 1.0
+		road["rb"] = clampf(float(road.get("wb", 0.0)) / maxf(float(tm.w), 0.1), 0.5, 2.0) if road.has("tend") and float(road.get("wb", 0.0)) > 1.0 else 1.0
 		DirAccess.make_dir_recursive_absolute("user://roads")
 		var tpl_path := "user://roads/piece_%d.glb" % Time.get_ticks_msec()
 		var holder := Node3D.new()

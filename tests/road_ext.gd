@@ -44,6 +44,7 @@ func _run() -> void:
 	var uvs := PackedVector2Array()
 	var idx := PackedInt32Array()
 	var gappy := OS.get_environment("GAPS") == "1"
+	var arrows := OS.get_environment("ARROWS") == "1"
 	var steps := 80
 	var arc := 0.0
 	var prev_c := cl(0.0)
@@ -56,7 +57,7 @@ func _run() -> void:
 		var d := Vector3(c2.x - c.x, 0, c2.z - c.z).normalized()
 		var side := Vector3(-d.z, 0, d.x)
 		for sg in [1.0, -1.0]:
-			var q: Vector3 = c + side * (4.0 + 0.7 * sin(t / 2.5)) * sg
+			var q: Vector3 = c + side * (4.0 + 0.7 * sin(t / 2.5) if not arrows else 4.0 * minf(1.0, minf(fposmod(t, 12.0), 12.0 - fposmod(t, 12.0)) / 3.0 + 0.05)) * sg
 			q.y = gh(q.x, q.z)
 			verts.append(q)
 			uvs.append(Vector2(0.0 if sg > 0 else 1.0, arc / 6.5))
@@ -242,3 +243,28 @@ func _connect_test(main) -> void:
 				end_y_err = maxf(end_y_err, absf(w.y - gh(w.x, w.z) - 0.01))
 	check("end width matches the other road", near_end_count > 0 and near_end_half < 3.7 and near_end_half > 2.4, "half %.2f (%d verts)" % [near_end_half, near_end_count])
 	check("end height matches the other road", end_y_err < 0.45, "%.3f" % end_y_err)
+	main.selected = 0
+	main._road_begin()
+	main._road_add_point(cl(151.0))
+	var p2 := cl(230.0)
+	main._road_add_point(Vector3(p2.x, p2.y - 0.02, p2.z))
+	main._road_add_point(Vector3(tap.x, tap.y, tap.z), target_index)
+	main._road_toggle_tex()
+	check("texture-from-end flag", main.road.get("tex_end", false), "")
+	var before2: int = main.objects.size()
+	main._road_build()
+	check("road built with texture from the other end", main.objects.size() == before2 + 1 and main.objects[before2].road.get("rev", false), "")
+	if main.objects.size() == before2 + 1:
+		var smp2: Array = main._road_samples_ground()
+		var cnt2 := 0
+		var half2 := 0.0
+		for mi in main._meshes_of(main.nodes[before2]):
+			var vs2: PackedVector3Array = mi.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+			cnt2 += vs2.size()
+			for v in vs2:
+				var w2: Vector3 = mi.global_transform * v
+				var bd := INF
+				for sm in smp2:
+					bd = minf(bd, Vector2(sm[0].x - w2.x, sm[0].z - w2.z).length())
+				half2 = maxf(half2, bd)
+		check("rev road has geometry and sane width", cnt2 > 100 and half2 < 5.5, "%d verts half %.2f" % [cnt2, half2])
