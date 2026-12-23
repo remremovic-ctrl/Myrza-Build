@@ -464,6 +464,7 @@ func _build_ui() -> void:
 		["Зоны карты (районы, интерьеры)...", _open_zones],
 		["Линейка вкл/выкл", _toggle_ruler],
 		["Трассировка дороги вкл/выкл", _toggle_trace],
+		["Отчёт по последней дороге", _show_road_report],
 		["Сетка вкл/выкл", func(): grid.visible = not grid.visible],
 		["Панель объектов вкл/выкл", func(): side_panel.visible = not side_panel.visible],
 		[],
@@ -1850,6 +1851,16 @@ func _zone_start(zones: Array) -> Array:
 func _add_cache() -> void:
 	report_dialog.hide()
 	_ask_file(false, ["*.zip"], _import_zip)
+
+
+func _show_road_report() -> void:
+	touches.clear()
+	if road_report_dialog.get_parent() == null:
+		road_report_dialog.title = "Отчёт по дороге"
+		road_report_dialog.dialog_autowrap = true
+		add_child(road_report_dialog)
+	road_report_dialog.dialog_text = road_last_report
+	road_report_dialog.popup_centered(Vector2i(760, 520))
 
 
 func _show_report() -> void:
@@ -5296,6 +5307,11 @@ static func _road_samples(r: Dictionary) -> Array:
 
 
 var road_filled_note := false
+var road_report_head := ""
+var road_miss := 0
+var road_loaded := 0
+var road_last_report := "Дорог ещё не строили"
+var road_report_dialog := AcceptDialog.new()
 var road_sampler: Dictionary = {}
 var road_sampler_box := Rect2()
 
@@ -5316,10 +5332,11 @@ func _road_samples_ground() -> Array:
 	var want := Rect2(lo, hi - lo)
 	if road_sampler.is_empty() or not road_sampler_box.encloses(want):
 		var pad := Vector2(40, 40)
-		_ensure_models_in_rect(lo - pad, hi + pad)
+		road_loaded = _ensure_models_in_rect(lo - pad, hi + pad)
 		road_sampler_box = Rect2(lo - pad, hi - lo + pad * 2.0)
 		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip, 0.0)
 	var ys: Array = []
+	road_miss = 0
 	var prev: float = samples[0][0].y
 	var prev2 := prev
 	for k in samples.size():
@@ -5334,6 +5351,7 @@ func _road_samples_ground() -> Array:
 			h = _trace_h2(road_sampler, p.x, p.z, pred + 9.0, 0, true)
 		if is_nan(h):
 			h = prev
+			road_miss += 1
 		ys.append(h)
 		prev2 = prev
 		prev = h
@@ -5551,7 +5569,8 @@ func _road_parts_of(node: Node, only_mat := "") -> Array:
 	if kept.is_empty():
 		kept = _kept_parts(node, []).filter(func(p): return _trace_is_road_key(_mat_key(p.mat)))
 	if only_mat != "":
-		var same := kept.filter(func(p): return _mat_key(p.mat) == only_mat)
+		# Материал, на который нажали, берём даже если он не был отмечен в списке (обочина часто называется иначе).
+		var same := _kept_parts(node, []).filter(func(p): return _mat_key(p.mat) == only_mat)
 		if not same.is_empty():
 			return same
 	return kept
@@ -5564,7 +5583,7 @@ func _road_material_at(index: int, tap: Vector3) -> String:
 	var node: Node3D = nodes[index]
 	var best := ""
 	var best_score := INF
-	for p in _road_parts_of(node):
+	for p in _kept_parts(node, []):
 		var xf: Transform3D = node.global_transform * p.xf
 		var verts: PackedVector3Array = p.arrays[Mesh.ARRAY_VERTEX]
 		var idx = p.arrays[Mesh.ARRAY_INDEX]
@@ -5590,7 +5609,7 @@ func _road_material_at(index: int, tap: Vector3) -> String:
 			if score < best_score:
 				best_score = score
 				best = _mat_key(p.mat)
-	return best if best_score < 6.0 else ""
+	return best if best_score < 2.0 else ""
 
 
 func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float, only_mat := "") -> Dictionary:
@@ -6143,6 +6162,15 @@ func _road_build() -> void:
 		road.w = tm.w
 		road["ra"] = clampf(float(road.get("wa", 0.0)) / maxf(float(tm.w), 0.1), 0.5, 2.0) if float(road.get("wa", 0.0)) > 1.0 else 1.0
 		road["rb"] = clampf(float(road.get("wb", 0.0)) / maxf(float(tm.w), 0.1), 0.5, 2.0) if road.has("tend") and float(road.get("wb", 0.0)) > 1.0 else 1.0
+		var mats := {}
+		for mp in _kept_parts(nodes[road_src], []):
+			var mk := str(_mat_key(mp.mat))
+			mats[mk] = mats.get(mk, 0) + (mp.arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		var mat_lines := ""
+		for mk in mats:
+			mat_lines += "   %s%s (%d вершин)\n" % ["-> " if mk == str(road.get("tap_mat", "")) else "", mk, mats[mk]]
+		var az := rad_to_deg(atan2(f.x, -f.z))
+		road_report_head = "ДОРОГА (отчёт для разработчика)\nМатериалы объекта (-> нажатый):\n%s\nОтмечено в списке: %s\nНажатый материал: %s\nШирина у конца (замер): %.2f м\nШирина шаблона: %.2f м, длина шаблона: %.2f м\nСдвиг оси от точки нажатия: %.2f м (вправо по ходу)\nПокрытие шаблона: %.0f%%, сплошная полоса: %s\nНаправление: азимут %.1f°\nТочка A (игра): %s\nТекстура от конца: %s\n" % [mat_lines, str(road_keep), str(road.get("tap_mat", "")), float(road.get("wa", 0.0)), float(tm.w), float(tm.get("len", 20.0)), float(made.shift), float(tm.get("coverage", 1.0)) * 100.0, "да" if tm.get("filled", false) else "нет", az, str(_to_gta(a_point)), "да" if road.get("rev", false) else "нет"]
 		DirAccess.make_dir_recursive_absolute("user://roads")
 		var tpl_path := "user://roads/piece_%d.glb" % Time.get_ticks_msec()
 		var holder := Node3D.new()
@@ -6165,6 +6193,11 @@ func _road_build() -> void:
 	if samples.size() < 2:
 		_say("Поставьте хотя бы одну точку, куда пойдёт дорога")
 		return
+	if road_report_head != "":
+		road_last_report = road_report_head + "Точек линии: %d, без найденной земли: %d, подгружено моделей рельефа: %d\nСтык в конце: %s\n" % [samples.size(), road_miss, road_loaded, "да" if road.has("tend") else "нет"]
+		road_report_head = ""
+	else:
+		road_last_report += "\n(повторная правка дороги: точек %d, без земли %d)\n" % [samples.size(), road_miss]
 	# Слишком крутой поворот даёт складки: предупреждаем.
 	var tight := false
 	for k in range(1, samples.size()):
@@ -6205,7 +6238,7 @@ func _road_build() -> void:
 		_refresh_outliner()
 	else:
 		_append(entry)
-	_say("Дорога построена" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else "") + (". Исходный кусок был с дырами (заплатки): сделана сплошная полоса той же ширины и текстуры" if road_filled_note else ""))
+	_say("Дорога построена (подробности: Вид → Отчёт по дороге)" + (". Крутой поворот: могут быть складки, поставьте точки шире" if tight else "") + (". Исходный кусок был с дырами (заплатки): сделана сплошная полоса той же ширины и текстуры" if road_filled_note else ""))
 	road_filled_note = false
 
 

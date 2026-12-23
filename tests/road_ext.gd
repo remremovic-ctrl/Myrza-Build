@@ -45,7 +45,8 @@ func _run() -> void:
 	var idx := PackedInt32Array()
 	var gappy := OS.get_environment("GAPS") == "1"
 	var arrows := OS.get_environment("ARROWS") == "1"
-	var shoulder := OS.get_environment("SHOULDER") == "1"
+	var shoulder := OS.get_environment("SHOULDER") != ""
+	var shoulder_name := "road_gravel|test" if OS.get_environment("SHOULDER") == "1" else "sand_edge|test"
 	var steps := 80
 	var arc := 0.0
 	var prev_c := cl(0.0)
@@ -89,7 +90,7 @@ func _run() -> void:
 			if k > 0:
 				var b := (k - 1) * 2
 				si.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
-		road_node.add_child(_mesh_from(sv, si, su, "road_gravel|test"))
+		road_node.add_child(_mesh_from(sv, si, su, shoulder_name))
 	main.add_child(road_node)
 	main.objects.append({"model": 9001, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
 	main.nodes.append(road_node)
@@ -130,6 +131,7 @@ func _run() -> void:
 		await process_frame
 	main.selected = 0
 	if shoulder:
+		main.road_keep = [] if OS.get_environment("SHOULDER") == "1" else ["road_asph|test"]
 		main._road_begin_go()
 	else:
 		main._road_begin()
@@ -144,7 +146,7 @@ func _run() -> void:
 		tap.y = gh(tap.x, tap.z)
 	main._road_add_point(tap)
 	if shoulder:
-		check("tap material is the shoulder", main.road.get("tap_mat", "") == "road_gravel|test", str(main.road.get("tap_mat", "")))
+		check("tap material is the shoulder", main.road.get("tap_mat", "") == shoulder_name, str(main.road.get("tap_mat", "")))
 		check("shoulder width measured, not the big road", float(main.road.get("wa", 0.0)) > 1.0 and float(main.road.get("wa", 0.0)) < 3.5, str(main.road.get("wa", 0.0)))
 		for tt in [190.0, 230.0]:
 			var pp := cl(tt)
@@ -157,6 +159,7 @@ func _run() -> void:
 		check("shoulder road built", main.objects.size() == nb + 1, "")
 		if main.objects.size() == nb + 1:
 			check("shoulder road is narrow", float(main.objects[nb].road.w) < 3.5, str(main.objects[nb].road.w))
+			check("report exists", main.road_last_report.contains(shoulder_name), "")
 		print("FAILS ", fails)
 		quit()
 		return
