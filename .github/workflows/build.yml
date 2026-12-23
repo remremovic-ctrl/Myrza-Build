@@ -30,6 +30,7 @@ jobs:
           godot --headless --script res://tests/road_ext.gd 2>&1 | tee -a check.log
           GAPS=1 godot --headless --script res://tests/road_ext.gd 2>&1 | tee -a check.log
           ARROWS=1 godot --headless --script res://tests/road_ext.gd 2>&1 | tee -a check.log
+          SHOULDER=1 godot --headless --script res://tests/road_ext.gd 2>&1 | tee -a check.log
           if grep -E "SCRIPT ERROR|Parse Error|SMOKE FAIL|^FAIL " check.log; then exit 1; fi
           grep "SMOKE OK" check.log
           grep "FAILS 0" check.log

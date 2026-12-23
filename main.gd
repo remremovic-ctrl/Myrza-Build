@@ -5088,6 +5088,7 @@ func _road_add_point(point: Vector3, hit_index := -1) -> void:
 			road["tend"] = [-tdet.f.x, 0.0, -tdet.f.z]
 			road["wb"] = tdet.width
 			road["tgt"] = hit_index
+			road["tgt_mat"] = tdet.mat
 			_say("Конец соединён с дорогой: направление, ширина и высота совпадут. Нажмите «Построить».")
 			_road_preview()
 			return
@@ -5103,6 +5104,7 @@ func _road_add_point(point: Vector3, hit_index := -1) -> void:
 			road["det_axis"] = [det.f.x, det.f.z]
 			road["det_sure"] = det.sure
 			road["wa"] = det.width
+			road["tap_mat"] = det.mat
 			_say("Дорога: направление и конец взяты у самой дороги. Теперь нажимайте на землю, куда вести (можно несколько точек), потом «Построить»." if det.sure else "Дорога: направление найдено. Нажмите на землю в сторону продолжения.")
 	elif road.get("pending", false) and road.pts.size() == 2:
 		var dir: Vector3 = Vector3(point.x - road.pts[0][0], 0.0, point.z - road.pts[0][2])
@@ -5128,7 +5130,8 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 		return {}
 	var node: Node3D = nodes[index]
 	var pts := PackedVector3Array()
-	var kept := _kept_parts(node, road_keep)
+	var tap_mat := _road_material_at(index, tap)
+	var kept := _road_parts_of(node, tap_mat)
 	var found := false
 	for attempt in 2:
 		for p in kept:
@@ -5139,8 +5142,9 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 		if pts.size() >= 8:
 			found = true
 			break
-		# У другой дороги материалы могут называться иначе: берём всё, что похоже на асфальт.
-		kept = _kept_parts(node, []).filter(func(p): return _trace_is_road_key(_mat_key(p.mat)))
+		# Материал под нажатием дал слишком мало точек: берём все отмеченные материалы.
+		kept = _road_parts_of(node)
+		tap_mat = ""
 		pts = PackedVector3Array()
 	if not found:
 		return {}
@@ -5250,7 +5254,7 @@ func _road_detect(index: int, tap: Vector3) -> Dictionary:
 	var gy := _ground_at(a.x, a.z, tap.y + 3.0, {})
 	if gy > -INF:
 		a.y = gy
-	return {"f": Vector3(axis.x, 0.0, axis.y), "a": a, "sure": sure, "width": width}
+	return {"f": Vector3(axis.x, 0.0, axis.y), "a": a, "sure": sure, "width": width, "mat": tap_mat}
 
 
 static func _road_points(r: Dictionary) -> Array:
@@ -5278,7 +5282,7 @@ static func _road_samples(r: Dictionary) -> Array:
 		var length_in: float = pts[i].distance_to(pts[i - 1]) / 3.0 if i > 0 else 0.0
 		var length_out: float = pts[i].distance_to(pts[i + 1]) / 3.0 if i < pts.size() - 1 else 0.0
 		curve.add_point(pts[i], -tangent * length_in, tangent * length_out)
-	var line := curve.tessellate_even_length(6, 2.0)
+	var line := curve.tessellate_even_length(6, 1.0)
 	var out: Array = []
 	for k in line.size():
 		var a := line[maxi(k - 1, 0)]
@@ -5503,7 +5507,7 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 	var count := maxi(1, ceili(along / piece - 0.0001))
 	var stretch := 1.0
 	for part in template:
-		var tris := _split_surface(part, 3.0)
+		var tris := _split_surface(part, 1.5)
 		if tris.is_empty():
 			continue
 		var st := SurfaceTool.new()
@@ -5529,7 +5533,7 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 					var right: Vector3 = at[1].cross(Vector3.UP).normalized()
 					var ws := _road_width_scale(r, dist, along)
 					var lateral: float = (p[cross] - r.cc) * sc * r["as"] * ws * (-1.0 if rev else 1.0)
-					var world: Vector3 = at[0] + right * lateral + Vector3(0, at[2] * lateral, 0) + Vector3(0, (p.y - (r.yref + r.get("slope", 0.0) * (p[axis] - r.get("aref", 0.0)))) * sc + 0.03, 0)
+					var world: Vector3 = at[0] + right * lateral + Vector3(0, at[2] * lateral, 0) + Vector3(0, (p.y - (r.yref + r.get("slope", 0.0) * (p[axis] - r.get("aref", 0.0)))) * sc + 0.06, 0)
 					st.set_color(v[2])
 					st.set_uv(v[1])
 					st.add_vertex(world - centre)
@@ -5541,20 +5545,61 @@ static func _road_mesh_bent(r: Dictionary, samples: Array, template: Array, cent
 ## Берёт у выбранного объекта участок дороги ПЕРЕД точкой A (длиной length метров вдоль направления f)
 ## и переводит его в систему дороги: x вдоль, y высота от A, z поперёк. Ширину находит сам.
 ## Части объекта, отмеченные как дорога; если у этого объекта такие материалы не отмечены, берём всё похожее на асфальт.
-func _road_parts_of(node: Node) -> Array:
+## only_mat: оставить только материал, на который нажали (обочина отдельно от большой дороги).
+func _road_parts_of(node: Node, only_mat := "") -> Array:
 	var kept := _kept_parts(node, road_keep)
 	if kept.is_empty():
 		kept = _kept_parts(node, []).filter(func(p): return _trace_is_road_key(_mat_key(p.mat)))
+	if only_mat != "":
+		var same := kept.filter(func(p): return _mat_key(p.mat) == only_mat)
+		if not same.is_empty():
+			return same
 	return kept
 
 
-func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float) -> Dictionary:
+## Материал поверхности под точкой нажатия: по нему отличаем обочину от большой дороги.
+func _road_material_at(index: int, tap: Vector3) -> String:
+	if index < 0 or index >= nodes.size():
+		return ""
+	var node: Node3D = nodes[index]
+	var best := ""
+	var best_score := INF
+	for p in _road_parts_of(node):
+		var xf: Transform3D = node.global_transform * p.xf
+		var verts: PackedVector3Array = p.arrays[Mesh.ARRAY_VERTEX]
+		var idx = p.arrays[Mesh.ARRAY_INDEX]
+		var indexed: bool = idx is PackedInt32Array and idx.size() > 0
+		var count: int = idx.size() if indexed else verts.size()
+		var t := 0
+		while t + 2 < count:
+			var tri: Array = []
+			for k in 3:
+				tri.append(xf * verts[idx[t + k] if indexed else t + k])
+			t += 3
+			var a2 := Vector2(tri[0].x, tri[0].z)
+			var b2 := Vector2(tri[1].x, tri[1].z)
+			var c2 := Vector2(tri[2].x, tri[2].z)
+			var q := Vector2(tap.x, tap.z)
+			var d1: float = (q - b2).cross(a2 - b2)
+			var d2: float = (q - c2).cross(b2 - c2)
+			var d3: float = (q - a2).cross(c2 - a2)
+			var inside: bool = not ((d1 < 0.0 or d2 < 0.0 or d3 < 0.0) and (d1 > 0.0 or d2 > 0.0 or d3 > 0.0))
+			var centroid := (a2 + b2 + c2) / 3.0
+			var score: float = 0.0 if inside else q.distance_to(centroid) + 5.0
+			score += absf((tri[0].y + tri[1].y + tri[2].y) / 3.0 - tap.y) * 0.5
+			if score < best_score:
+				best_score = score
+				best = _mat_key(p.mat)
+	return best if best_score < 6.0 else ""
+
+
+func _road_make_template(index: int, a_point: Vector3, f: Vector3, length: float, only_mat := "") -> Dictionary:
 	var node: Node3D = nodes[index]
 	var r := f.cross(Vector3.UP).normalized()
 	var bas := Basis(f, Vector3.UP, r).transposed()
 	var m := Transform3D(bas, -(bas * a_point))
 	var parts: Array = []
-	for p in _road_parts_of(node):
+	for p in _road_parts_of(node, only_mat):
 		parts.append({"arrays": p.arrays, "mat": p.mat, "xf": m * node.global_transform * p.xf})
 	# Берём запас в 50 м, выпрямляем дорогу по её же осевой линии (повороты, дуги), потом режем по шагу текстуры.
 	var wide := _clip_parts(parts, 0, -50.0, 0.5)
@@ -6064,7 +6109,7 @@ func _road_build() -> void:
 	if road.get("pending", false):
 		var f := Vector3(road.t0[0], 0.0, road.t0[2]).normalized()
 		var a_point := Vector3(road.pts[0][0], road.pts[0][1], road.pts[0][2])
-		var made := _road_make_template(road_src, a_point, f, 20.0)
+		var made := _road_make_template(road_src, a_point, f, 20.0, str(road.get("tap_mat", "")))
 		if made.is_empty():
 			_say("Перед первой точкой нет отмеченной дороги. Нажмите точнее на дорогу, у самого её конца")
 			return
@@ -6075,7 +6120,7 @@ func _road_build() -> void:
 		if road.has("tend") and road.get("tex_end", false) and road.has("tgt") and int(road.tgt) < nodes.size():
 			var bpt := Vector3(road.pts.back()[0], road.pts.back()[1], road.pts.back()[2])
 			var fo := Vector3(-road.tend[0], 0.0, -road.tend[2]).normalized()
-			var made2 := _road_make_template(int(road.tgt), bpt, fo, 20.0)
+			var made2 := _road_make_template(int(road.tgt), bpt, fo, 20.0, str(road.get("tgt_mat", "")))
 			if made2.is_empty():
 				_say("У дороги на конце не нашёл кусок для текстуры, беру от начала")
 			else:

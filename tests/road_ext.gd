@@ -45,6 +45,7 @@ func _run() -> void:
 	var idx := PackedInt32Array()
 	var gappy := OS.get_environment("GAPS") == "1"
 	var arrows := OS.get_environment("ARROWS") == "1"
+	var shoulder := OS.get_environment("SHOULDER") == "1"
 	var steps := 80
 	var arc := 0.0
 	var prev_c := cl(0.0)
@@ -66,6 +67,29 @@ func _run() -> void:
 			idx.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
 	var road_node := Node3D.new()
 	road_node.add_child(_mesh_from(verts, idx, uvs, "road_asph|test"))
+	if shoulder:
+		var sv := PackedVector3Array()
+		var su := PackedVector2Array()
+		var si := PackedInt32Array()
+		var sarc := 0.0
+		var sprev := cl(0.0)
+		for k in steps + 1:
+			var t2 := k * 2.0
+			sarc += Vector2(cl(t2).x - sprev.x, cl(t2).z - sprev.z).length()
+			sprev = cl(t2)
+			var c := cl(t2)
+			var c2 := cl(t2 + 0.01)
+			var d := Vector3(c2.x - c.x, 0, c2.z - c.z).normalized()
+			var side := Vector3(-d.z, 0, d.x)
+			for off in [4.0, 6.0]:
+				var q: Vector3 = c + side * off
+				q.y = gh(q.x, q.z)
+				sv.append(q)
+				su.append(Vector2((off - 4.0) / 2.0, sarc / 3.0))
+			if k > 0:
+				var b := (k - 1) * 2
+				si.append_array(PackedInt32Array([b, b + 2, b + 1, b + 1, b + 2, b + 3]))
+		road_node.add_child(_mesh_from(sv, si, su, "road_gravel|test"))
 	main.add_child(road_node)
 	main.objects.append({"model": 9001, "pos": Vector3.ZERO, "rot": Vector3.ZERO, "src": -1})
 	main.nodes.append(road_node)
@@ -105,10 +129,37 @@ func _run() -> void:
 	for i in 3:
 		await process_frame
 	main.selected = 0
-	main._road_begin()
+	if shoulder:
+		main._road_begin_go()
+	else:
+		main._road_begin()
 	check("road mode started", main.road_mode)
 	var tap := cl(151.0)
+	if shoulder:
+		var h0 := cl(151.0)
+		var h1 := cl(151.01)
+		var dd := Vector3(h1.x - h0.x, 0, h1.z - h0.z).normalized()
+		var sd := Vector3(-dd.z, 0, dd.x)
+		tap = h0 + sd * 5.0
+		tap.y = gh(tap.x, tap.z)
 	main._road_add_point(tap)
+	if shoulder:
+		check("tap material is the shoulder", main.road.get("tap_mat", "") == "road_gravel|test", str(main.road.get("tap_mat", "")))
+		check("shoulder width measured, not the big road", float(main.road.get("wa", 0.0)) > 1.0 and float(main.road.get("wa", 0.0)) < 3.5, str(main.road.get("wa", 0.0)))
+		for tt in [190.0, 230.0]:
+			var pp := cl(tt)
+			var hh := cl(tt + 0.01)
+			var dv := Vector3(hh.x - pp.x, 0, hh.z - pp.z).normalized()
+			var qq := pp + Vector3(-dv.z, 0, dv.x) * 5.0
+			main._road_add_point(Vector3(qq.x, gh(qq.x, qq.z) - 0.02, qq.z))
+		var nb: int = main.objects.size()
+		main._road_build()
+		check("shoulder road built", main.objects.size() == nb + 1, "")
+		if main.objects.size() == nb + 1:
+			check("shoulder road is narrow", float(main.objects[nb].road.w) < 3.5, str(main.objects[nb].road.w))
+		print("FAILS ", fails)
+		quit()
+		return
 	check("heading detected", main.road.has("det_axis") and main.road.get("det_sure", false), str(main.road.get("det_sure")))
 	var c2 := cl(160.01)
 	var c1 := cl(160.0)
@@ -130,6 +181,7 @@ func _run() -> void:
 		var rd: Dictionary = main.objects[before].road
 		var node: Node3D = main.nodes[before]
 		var worst := 0.0
+		var lowest := INF
 		var count := 0
 		var lateral_worst := 0.0
 		var xmax := -INF
@@ -140,6 +192,8 @@ func _run() -> void:
 				var w: Vector3 = mi.global_transform * v
 				var er := absf(w.y - gh(w.x, w.z) - 0.01)
 				worst = maxf(worst, er)
+				if w.x > cl(165.0).x:
+					lowest = minf(lowest, w.y - gh(w.x, w.z) + 0.02)
 				count += 1
 				xmax = maxf(xmax, w.x)
 				xmin = minf(xmin, w.x)
@@ -150,6 +204,7 @@ func _run() -> void:
 				lateral_worst = maxf(lateral_worst, best)
 		check("new road vertices exist", count > 100, str(count))
 		check("new road follows relief", worst < 0.35, "worst %.3f" % worst)
+		check("new road does not sink into the ground", lowest > -0.12, "lowest %.3f" % lowest)
 		check("new road follows the curve", lateral_worst < 6.0, "worst offset %.2f" % lateral_worst)
 		check("new road reaches the last point", xmax > cl(270.0).x, "xmax %.1f" % xmax)
 		check("new road starts at old end", xmin < endp.x + 4.0, "xmin %.1f end %.1f" % [xmin, endp.x])
