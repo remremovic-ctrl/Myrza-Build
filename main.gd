@@ -993,11 +993,65 @@ func _load_glb(path: String) -> Node3D:
 
 
 var glb_cache := {}
+var glb_mesh_list := {}
 var mat_textures := {}
 
 
+## Все узлы с мешами внутри загруженного GLB в порядке обхода: это «объекты Блендера».
+func _glb_collect_meshes(node: Node, out: Array) -> void:
+	if node is MeshInstance3D and (node as MeshInstance3D).mesh != null:
+		out.append(node)
+	for c in node.get_children():
+		_glb_collect_meshes(c, out)
+
+
+## Положение узла относительно корня GLB.
+func _glb_relative_transform(node: Node3D, root: Node3D) -> Transform3D:
+	var t := Transform3D.IDENTITY
+	var cur: Node = node
+	while cur != null and cur != root:
+		if cur is Node3D:
+			t = (cur as Node3D).transform * t
+		cur = cur.get_parent()
+	return t
+
+
+## Открывает GLB-карту по частям: каждый объект Блендера (узел с мешем) становится отдельным объектом редактора
+## на своём месте. Возвращает false, если в файле меньше двух объектов.
+func _open_glb_map(path: String) -> bool:
+	var root := _load_glb(path)
+	if root == null:
+		return false
+	var meshes: Array = []
+	_glb_collect_meshes(root, meshes)
+	if meshes.size() < 2:
+		root.queue_free()
+		return false
+	var key: String = path + "|" + str(FileAccess.get_modified_time(path))
+	glb_cache[key] = root
+	glb_mesh_list[key] = meshes
+	var list: Array = []
+	for i in meshes.size():
+		var mi: MeshInstance3D = meshes[i]
+		var g := _glb_relative_transform(mi, root)
+		var sc := g.basis.get_scale()
+		var rot_basis := g.basis.orthonormalized()
+		var e := rot_basis.get_euler(EULER_ORDER_YXZ)
+		var entry := {"model": -1, "glb": path, "gnode": i, "gname": str(mi.name),
+			"pos": _to_gta(g.origin), "rot": Vector3(rad_to_deg(e.x), -rad_to_deg(e.z), rad_to_deg(e.y)), "scale": 1.0, "src": -1}
+		var uniform := absf(sc.x - sc.y) < 0.001 * maxf(absf(sc.x), 0.001) and absf(sc.y - sc.z) < 0.001 * maxf(absf(sc.y), 0.001) and sc.x > 0.0
+		if uniform:
+			entry.scale = sc.x
+		else:
+			entry["gscale"] = [sc.x, sc.y, sc.z]
+		list.append(entry)
+	_append_many(list)
+	_say("Карта из GLB открыта по частям: %d объектов, как в Блендере" % list.size())
+	return true
+
+
 func _node_key(o: Dictionary) -> String:
-	return "%d|%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")) + str(o.get("mats", "")), flat_all]
+	return "%d|%s%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), ("#" + str(o.gnode)) if o.has("gnode") else "", o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")) + str(o.get("mats", "")), flat_all]
 
 
 func _make_node(o: Dictionary) -> Node3D:
@@ -1015,7 +1069,26 @@ func _make_node(o: Dictionary) -> Node3D:
 			if not glb_cache.has(cache_key):
 				glb_cache[cache_key] = _load_glb(o.glb)
 			var cached: Node = glb_cache[cache_key]
-			if cached:
+			if cached and o.has("gnode"):
+				if not glb_mesh_list.has(cache_key):
+					var found: Array = []
+					_glb_collect_meshes(cached, found)
+					glb_mesh_list[cache_key] = found
+				var list: Array = glb_mesh_list[cache_key]
+				var gi := int(o.gnode)
+				if gi >= 0 and gi < list.size():
+					var src: MeshInstance3D = list[gi]
+					var part := MeshInstance3D.new()
+					part.mesh = src.mesh
+					for si in src.mesh.get_surface_count():
+						var ov := src.get_surface_override_material(si)
+						if ov:
+							part.set_surface_override_material(si, ov)
+					if o.has("gscale"):
+						part.transform = Transform3D(Basis.from_scale(Vector3(o.gscale[0], o.gscale[1], o.gscale[2])), Vector3.ZERO)
+					_limit_range(part)
+					holder.add_child(part)
+			elif cached:
 				holder.add_child(cached.duplicate())
 		if holder.get_child_count() > 0:
 			_apply_look(holder, o)
@@ -1410,6 +1483,16 @@ func _append(o: Dictionary) -> void:
 	selected = objects.size() - 1
 	_refresh_outliner()
 	_select(selected)
+
+
+func _reset_document_after_glb(path: String) -> void:
+	current_path = path
+	current_slot = ""
+	selected = -1
+	picked = []
+	_refresh_selection()
+	_view_all()
+	_remember_session()
 
 
 func _add_glb(path: String) -> void:
@@ -2844,6 +2927,7 @@ func _new_map() -> void:
 	zone_cache = []
 	mat_textures.clear()
 	glb_cache.clear()
+	glb_mesh_list.clear()
 	target = Vector3.ZERO
 	distance = 40.0
 	_update_camera()
@@ -2883,6 +2967,12 @@ func _open_file(path: String) -> void:
 		from_zip = _godot_scene_in_zip(path)
 		if from_zip == "":
 			_import_zip(path)
+			return
+	if kind == "glb":
+		_say("Читаю GLB...")
+		await get_tree().process_frame
+		if _open_glb_map(path):
+			_reset_document_after_glb(path)
 			return
 	if kind == "glb" or kind == "dff":
 		_add_glb(path)
@@ -3071,6 +3161,7 @@ func _unpack(path: String, base := false) -> void:
 	if base:
 		mat_textures.clear()
 		glb_cache.clear()
+		glb_mesh_list.clear()
 		if not objects.is_empty():
 			_rebuild(true)
 		var report := _model_report()
