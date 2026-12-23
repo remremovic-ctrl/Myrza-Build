@@ -1131,7 +1131,7 @@ func _fill_model(model: int, holders: Array) -> void:
 
 
 ## Дорога может идти туда, где модели ещё не подгружены (камера далеко): грузим всё в полосе вокруг неё сразу.
-func _ensure_models_in_rect(lo: Vector2, hi: Vector2, margin := 120.0) -> int:
+func _ensure_models_in_rect(lo: Vector2, hi: Vector2, margin := 300.0) -> int:
 	var by_model := {}
 	for i in mini(objects.size(), nodes.size()):
 		var model: int = objects[i].model
@@ -1156,7 +1156,7 @@ func _ensure_models_in_rect(lo: Vector2, hi: Vector2, margin := 120.0) -> int:
 		pending.erase(model)
 		waiting.erase(model)
 		loaded += 1
-		if loaded >= 80:
+		if loaded >= 200:
 			break
 	if loaded > 0:
 		stream_dirty = true
@@ -5314,7 +5314,7 @@ func _road_samples_ground() -> Array:
 		var pad := Vector2(40, 40)
 		_ensure_models_in_rect(lo - pad, hi + pad)
 		road_sampler_box = Rect2(lo - pad, hi - lo + pad * 2.0)
-		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip, 8.0)
+		road_sampler = _trace_sampler2(road_sampler_box.position, road_sampler_box.end, skip, 0.0)
 	var ys: Array = []
 	var prev: float = samples[0][0].y
 	var prev2 := prev
@@ -5325,9 +5325,9 @@ func _road_samples_ground() -> Array:
 			continue
 		# На подъёме земля впереди выше: ищем от предсказанной высоты (по тренду), а не от предыдущей.
 		var pred: float = prev + clampf(prev - prev2, -3.0, 3.0)
-		var h: float = _trace_h2(road_sampler, p.x, p.z, pred + 2.5, 0)
+		var h: float = _trace_h2(road_sampler, p.x, p.z, pred + 2.5, 0, true)
 		if is_nan(h):
-			h = _trace_h2(road_sampler, p.x, p.z, pred + 9.0, 0)
+			h = _trace_h2(road_sampler, p.x, p.z, pred + 9.0, 0, true)
 		if is_nan(h):
 			h = prev
 		ys.append(h)
@@ -5366,8 +5366,8 @@ func _road_samples_ground() -> Array:
 	for k in samples.size():
 		var p: Vector3 = samples[k][0]
 		var right: Vector3 = (samples[k][1] as Vector3).cross(Vector3.UP).normalized()
-		var hl: float = _trace_h2(road_sampler, p.x - right.x * half, p.z - right.z * half, p.y + 1.2, 0)
-		var hr: float = _trace_h2(road_sampler, p.x + right.x * half, p.z + right.z * half, p.y + 1.2, 0)
+		var hl: float = _trace_h2(road_sampler, p.x - right.x * half, p.z - right.z * half, p.y + 1.2, 0, true)
+		var hr: float = _trace_h2(road_sampler, p.x + right.x * half, p.z + right.z * half, p.y + 1.2, 0, true)
 		if is_nan(hl) or is_nan(hr) or absf(hl - p.y) > 1.5 or absf(hr - p.y) > 1.5:
 			bank.append(NAN)
 		else:
@@ -7901,7 +7901,7 @@ func _trace_sampler2(lo: Vector2, hi: Vector2, skip_index := -1, min_extent := 0
 
 
 ## kind: 0 любая поверхность, 1 только земля (без дороги), 2 только дорога. NAN, если нет.
-func _trace_h2(s: Dictionary, x: float, z: float, from_y: float, kind: int) -> float:
+func _trace_h2(s: Dictionary, x: float, z: float, from_y: float, kind: int, flat_only := false) -> float:
 	var key := Vector2i(int(floor(x / s.cell)), int(floor(z / s.cell)))
 	if not s.grid.has(key):
 		return NAN
@@ -7917,13 +7917,23 @@ func _trace_h2(s: Dictionary, x: float, z: float, from_y: float, kind: int) -> f
 			if kind == 2 and not part[3]:
 				continue
 			var inverse: Transform3D = part[0]
-			var found: Dictionary = (part[2] as TriangleMesh).intersect_ray(inverse * origin, (inverse.basis * Vector3.DOWN).normalized())
-			if found.is_empty():
-				continue
 			var world: Transform3D = part[1]
-			var yy: float = (world * (found.position as Vector3)).y
-			if yy <= from_y + 0.001:
-				best = maxf(best, yy)
+			var ray_from := origin
+			for attempt in (4 if flat_only else 1):
+				var found: Dictionary = (part[2] as TriangleMesh).intersect_ray(inverse * ray_from, (inverse.basis * Vector3.DOWN).normalized())
+				if found.is_empty():
+					break
+				var hit_world: Vector3 = world * (found.position as Vector3)
+				var yy: float = hit_world.y
+				if flat_only:
+					# Стены, столбы, борта: вертикальные грани не считаем землёй, ищем ниже.
+					var nrm: Vector3 = (world.basis * (found.normal as Vector3)).normalized()
+					if absf(nrm.y) < 0.35:
+						ray_from = Vector3(x, yy - 0.03, z)
+						continue
+				if yy <= from_y + 0.001:
+					best = maxf(best, yy)
+				break
 	return best if best > -INF else NAN
 
 
