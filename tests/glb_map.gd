@@ -1,4 +1,6 @@
 extends SceneTree
+
+const ExportVerify := preload("res://tests/export_verify.gd")
 var fails := 0
 func check(name: String, ok: bool, info := "") -> void:
 	print(("OK   " if ok else "FAIL ") + name + " " + info)
@@ -84,6 +86,8 @@ func _run() -> void:
 		await process_frame
 	var ex = JSON.parse_string(FileAccess.get_file_as_string("user://glb_map_export/objects.json"))
 	check("Godot export keeps all objects", ex != null and ex.objects.size() == specs.size(), str(ex.objects.size() if ex else -1))
+	var vmsg: String = ExportVerify.check(main, "user://glb_map_export")
+	check("export matches the app (transforms, files, GLB open)", vmsg == "", vmsg)
 	var mc := 0
 	for f in DirAccess.get_files_at("user://glb_map_export/models"):
 		if f.ends_with(".glb"):

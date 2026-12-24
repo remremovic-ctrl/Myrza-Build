@@ -1,4 +1,6 @@
 extends SceneTree
+
+const ExportVerify := preload("res://tests/export_verify.gd")
 ## Проверка в CI: открытие ZIP с картой.
 
 
@@ -365,6 +367,10 @@ func _run() -> void:
 	if not FileAccess.file_exists(export_dir + "/map.tscn") or not FileAccess.file_exists(export_dir + "/objects.json"):
 		_fail("godot export")
 		return
+	var vmsg := ExportVerify.check(main, export_dir)
+	if vmsg != "":
+		_fail("godot verify: " + vmsg)
+		return
 	var project_zip := "user://project_test.zip"
 	var count_before: int = main.objects.size()
 	await main._save_project_zip(project_zip, true)
@@ -424,3 +430,4 @@ func _run() -> void:
 func _fail(reason: String) -> void:
 	print("SMOKE FAIL: ", reason)
 	quit(1)
+
