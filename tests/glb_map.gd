@@ -31,6 +31,9 @@ func _run() -> void:
 		await process_frame
 	main.start_screen.hide()
 	main._new_map()
+	var lazy := OS.get_environment("LAZY") == "1"
+	if lazy:
+		main.lazy_glb_min = 0
 	# сцена как из Блендера: коллекция (пустышка) с поворотом, внутри объекты; один с неравномерным масштабом, один зеркальный
 	var scene := Node3D.new()
 	scene.name = "Scene"
@@ -49,6 +52,12 @@ func _run() -> void:
 		var mi := MeshInstance3D.new()
 		mi.name = "Obj%d" % k
 		mi.mesh = _mesh(specs[k][0])
+		if k == 0:
+			var img := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+			img.fill(Color(1, 0, 0))
+			var sm := StandardMaterial3D.new()
+			sm.albedo_texture = ImageTexture.create_from_image(img)
+			(mi.mesh as ArrayMesh).surface_set_material(0, sm)
 		mi.transform = specs[k][1]
 		coll.add_child(mi)
 		expected.append(coll.transform * (specs[k][1] as Transform3D))
@@ -65,6 +74,22 @@ func _run() -> void:
 		quit()
 		return
 	await process_frame
+	if lazy:
+		check("big GLB uses lazy reader", main.glb_lazy.size() == 1)
+		var stubs := 0
+		main.target = Vector3(100, 0, 40)
+		main.lazy_dirty = true
+		for k in 5:
+			main._lazy_step()
+			await process_frame
+		stubs = 0
+		for n in main.nodes:
+			if main._lazy_is_stub(n):
+				stubs += 1
+		check("nearby objects loaded from file", stubs == 0, str(stubs))
+	var mm: Array = main._meshes_of(main.nodes[0])
+	var smat = mm[0].mesh.surface_get_material(0) if mm.size() > 0 else null
+	check("texture survives", smat != null and smat.albedo_texture != null)
 	var box := BoxMesh.new()
 	for i in specs.size():
 		var want: Transform3D = expected[i]

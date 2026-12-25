@@ -1019,6 +1019,8 @@ func _glb_relative_transform(node: Node3D, root: Node3D) -> Transform3D:
 ## Открывает GLB-карту по частям: каждый объект Блендера (узел с мешем) становится отдельным объектом редактора
 ## на своём месте. Возвращает false, если в файле меньше двух объектов.
 func _open_glb_map(path: String) -> bool:
+	if _file_size(path) > lazy_glb_min:
+		return _open_glb_lazy(path)
 	var root := _load_glb(path)
 	if root == null:
 		return false
@@ -1050,6 +1052,140 @@ func _open_glb_map(path: String) -> bool:
 	return true
 
 
+## Размер GLB, начиная с которого файл читается по кускам (целиком он в память телефона не влезет).
+var lazy_glb_min := 80 * 1024 * 1024
+var glb_lazy := {}
+var lazy_cap := 220 * 1024 * 1024
+var lazy_queue: Array = []
+var lazy_center := Vector3(INF, 0, 0)
+var lazy_dirty := true
+
+
+func _glb_entry(path: String, i: int, gname: String, g: Transform3D) -> Dictionary:
+	var sc := g.basis.get_scale()
+	var e := g.basis.orthonormalized().get_euler(EULER_ORDER_YXZ)
+	var entry := {"model": -1, "glb": path, "gnode": i, "gname": gname,
+		"pos": _to_gta(g.origin), "rot": Vector3(rad_to_deg(e.x), -rad_to_deg(e.z), rad_to_deg(e.y)), "scale": 1.0, "src": -1}
+	var uniform := absf(sc.x - sc.y) < 0.001 * maxf(absf(sc.x), 0.001) and absf(sc.y - sc.z) < 0.001 * maxf(absf(sc.y), 0.001) and sc.x > 0.0
+	if uniform:
+		entry.scale = sc.x
+	else:
+		entry["gscale"] = [sc.x, sc.y, sc.z]
+	return entry
+
+
+func _lazy_key(path: String) -> String:
+	return path + "|" + str(FileAccess.get_modified_time(path))
+
+
+## Очень большой GLB: читаем только описание, вершины и картинки подгружаем рядом с камерой.
+func _open_glb_lazy(path: String) -> bool:
+	_say("Большой GLB: читаю описание сцены...")
+	var lz := GlbLazy.new()
+	if not lz.open(path):
+		_say("GLB не открыт: " + lz.error)
+		return false
+	if lz.parts.size() < 1:
+		_say("В GLB нет мешей")
+		return false
+	glb_lazy[_lazy_key(path)] = lz
+	var list: Array = []
+	for i in lz.parts.size():
+		var p: Dictionary = lz.parts[i]
+		list.append(_glb_entry(path, i, p.name, p.xf))
+	_append_many(list)
+	_say("Большой GLB открыт по частям: %d объектов. Рядом с камерой подгружаются, остальное стоит серыми коробками." % list.size())
+	return true
+
+
+## Достраивает меш объекта из большого GLB. Возвращает true, если получилось.
+func _lazy_fill(holder: Node3D) -> bool:
+	var o: Dictionary = holder.get_meta("lazy_o")
+	var lz: GlbLazy = glb_lazy.get(_lazy_key(o.glb))
+	if lz == null:
+		return false
+	var gi := int(o.gnode)
+	if gi < 0 or gi >= lz.parts.size():
+		return false
+	var mesh := lz.get_mesh(int(lz.parts[gi].mesh))
+	if mesh == null:
+		holder.set_meta("lazy_failed", true)
+		return false
+	for child in holder.get_children():
+		holder.remove_child(child)
+		child.queue_free()
+	var part := MeshInstance3D.new()
+	part.mesh = mesh
+	if o.has("gscale"):
+		part.transform = Transform3D(Basis.from_scale(Vector3(o.gscale[0], o.gscale[1], o.gscale[2])), Vector3.ZERO)
+	_limit_range(part)
+	holder.add_child(part)
+	_apply_look(holder, o)
+	return true
+
+
+func _lazy_stub(holder: Node3D) -> void:
+	for child in holder.get_children():
+		holder.remove_child(child)
+		child.queue_free()
+	var box := MeshInstance3D.new()
+	box.mesh = placeholder_mesh
+	box.visibility_range_end = 500.0
+	box.set_meta("placeholder", true)
+	holder.add_child(box)
+
+
+func _lazy_is_stub(holder: Node3D) -> bool:
+	for c in holder.get_children():
+		if c.has_meta("placeholder"):
+			return true
+	return holder.get_child_count() == 0
+
+
+## Рядом с камерой достраиваем объекты большого GLB, далёкие возвращаем в коробки, когда память кончается.
+func _lazy_step() -> void:
+	if glb_lazy.is_empty():
+		return
+	var reach := minf(maxf(load_radius, distance * 1.2), 700.0)
+	if lazy_dirty or target.distance_to(lazy_center) > reach * 0.25:
+		lazy_dirty = false
+		lazy_center = target
+		var found: Array = []
+		for i in mini(objects.size(), nodes.size()):
+			var node: Node3D = nodes[i]
+			if not node.has_meta("lazy_o") or node.has_meta("lazy_failed") or not _lazy_is_stub(node):
+				continue
+			var d := Vector2(node.position.x - target.x, node.position.z - target.z).length()
+			if d <= reach:
+				found.append([d, node])
+		found.sort_custom(func(a, b): return a[0] < b[0])
+		lazy_queue = found.slice(0, 4000)
+	if lazy_queue.is_empty():
+		return
+	var started := Time.get_ticks_msec()
+	var budget := 10 if (not touches.is_empty() or flying) else 35
+	while not lazy_queue.is_empty() and Time.get_ticks_msec() - started < budget:
+		var item: Array = lazy_queue.pop_front()
+		if is_instance_valid(item[1]) and _lazy_is_stub(item[1]):
+			_lazy_fill(item[1])
+	var used := 0
+	for lz in glb_lazy.values():
+		used += lz.cache_bytes
+	if used > lazy_cap:
+		_lazy_evict(reach * 0.7)
+
+
+func _lazy_evict(keep_within: float) -> void:
+	for i in mini(objects.size(), nodes.size()):
+		var node: Node3D = nodes[i]
+		if node.has_meta("lazy_o") and not _lazy_is_stub(node):
+			if Vector2(node.position.x - target.x, node.position.z - target.z).length() > keep_within:
+				_lazy_stub(node)
+	for lz in glb_lazy.values():
+		lz.clear_cache()
+	lazy_dirty = true
+
+
 func _node_key(o: Dictionary) -> String:
 	return "%d|%s%s|%s|%s|%s|%s|%s|%s" % [o.model, o.get("glb", ""), ("#" + str(o.gnode)) if o.has("gnode") else "", o.get("color", ""), o.get("texture", ""), o.get("gtex", ""), o.get("flat", false), str(o.get("retex", "")) + str(o.get("mats", "")), flat_all]
 
@@ -1066,9 +1202,16 @@ func _make_node(o: Dictionary) -> Node3D:
 				holder.add_child(part)
 		else:
 			var cache_key: String = o.glb + "|" + str(FileAccess.get_modified_time(o.glb))
-			if not glb_cache.has(cache_key):
+			if o.has("gnode") and not glb_lazy.has(cache_key) and not glb_cache.has(cache_key) and _file_size(o.glb) > lazy_glb_min:
+				var lz := GlbLazy.new()
+				if lz.open(o.glb):
+					glb_lazy[cache_key] = lz
+			if glb_lazy.has(cache_key) and o.has("gnode"):
+				holder.set_meta("lazy_o", o)
+				lazy_dirty = true
+			elif not glb_cache.has(cache_key):
 				glb_cache[cache_key] = _load_glb(o.glb)
-			var cached: Node = glb_cache[cache_key]
+			var cached: Node = glb_cache.get(cache_key)
 			if cached and o.has("gnode"):
 				if not glb_mesh_list.has(cache_key):
 					var found: Array = []
@@ -1105,7 +1248,9 @@ func _make_node(o: Dictionary) -> Node3D:
 			holder.add_child(mi)
 			_apply_look(holder, o)
 		holder.set_meta("look_o", o)
-	if holder.get_child_count() == 0:
+	if holder.has_meta("lazy_o"):
+		_lazy_stub(holder)
+	elif holder.get_child_count() == 0:
 		var box := MeshInstance3D.new()
 		box.mesh = placeholder_mesh
 		box.set_meta("placeholder", true)
@@ -1154,6 +1299,7 @@ func _process(delta: float) -> void:
 		_fly_step(delta)
 	if exporting:
 		return
+	_lazy_step()
 	var reach := _reach()
 	if stream_dirty or target.distance_to(stream_center) > stream_reach * 0.25 or reach > stream_reach * 1.25:
 		_queue_models(reach)
@@ -2928,6 +3074,7 @@ func _new_map() -> void:
 	mat_textures.clear()
 	glb_cache.clear()
 	glb_mesh_list.clear()
+	glb_lazy.clear()
 	target = Vector3.ZERO
 	distance = 40.0
 	_update_camera()
@@ -4281,6 +4428,7 @@ func _export_godot(folder: String) -> void:
 			by_model[mm] = []
 		by_model[mm].append(j)
 	var missing_box_done := false
+	var lazy_prev: Node3D = null
 	for n in order.size():
 		var i: int = order[n]
 		var model: int = objects[i].model
@@ -4295,6 +4443,19 @@ func _export_godot(folder: String) -> void:
 		var w := GlbStream.new()
 		var good := w.begin()
 		var added := 0
+		if lazy_prev != null and is_instance_valid(lazy_prev):
+			_lazy_stub(lazy_prev)
+			lazy_prev = null
+		if nodes[i].has_meta("lazy_o"):
+			lazy_prev = nodes[i]
+			if _lazy_is_stub(nodes[i]):
+				_lazy_fill(nodes[i])
+			var used_bytes := 0
+			for lzx in glb_lazy.values():
+				used_bytes += lzx.cache_bytes
+			if used_bytes > lazy_cap:
+				for lzx in glb_lazy.values():
+					lzx.clear_cache()
 		var is_missing := _parts_of(nodes[i], Transform3D.IDENTITY).is_empty()
 		if is_missing:
 			# Данные модели не нашлись: один общий файл-заглушка (оранжевый куб) на все такие объекты.
