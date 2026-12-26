@@ -87,6 +87,7 @@ func _run() -> void:
 			if main._lazy_is_stub(n):
 				stubs += 1
 		check("nearby objects loaded from file", stubs == 0, str(stubs))
+		check("bounds follow the real mesh", main._bounds(main.nodes[0]).size.length() > 3.0, str(main._bounds(main.nodes[0]).size))
 	var mm: Array = main._meshes_of(main.nodes[0])
 	var smat = mm[0].mesh.surface_get_material(0) if mm.size() > 0 else null
 	check("texture survives", smat != null and smat.albedo_texture != null)

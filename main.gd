@@ -1094,7 +1094,8 @@ func _open_glb_lazy(path: String) -> bool:
 		var p: Dictionary = lz.parts[i]
 		list.append(_glb_entry(path, i, p.name, p.xf))
 	_append_many(list)
-	_say("Большой GLB открыт по частям: %d объектов. Рядом с камерой подгружаются, остальное стоит серыми коробками." % list.size())
+	part_pick = true   # в большой карте часто несколько предметов склеены в один: нажатие берёт только кусок
+	_say("Большой GLB открыт: %d объектов. Рядом с камерой подгружаются, остальное серые коробки. Нажатие берёт отдельный кусок (двойное: объект целиком)." % list.size())
 	return true
 
 
@@ -1120,6 +1121,7 @@ func _lazy_fill(holder: Node3D) -> bool:
 		part.transform = Transform3D(Basis.from_scale(Vector3(o.gscale[0], o.gscale[1], o.gscale[2])), Vector3.ZERO)
 	_limit_range(part)
 	holder.add_child(part)
+	holder.remove_meta("bounds")   # коробка заглушки больше не годится для выбора пальцем
 	_apply_look(holder, o)
 	return true
 
@@ -1133,6 +1135,8 @@ func _lazy_stub(holder: Node3D) -> void:
 	box.visibility_range_end = 500.0
 	box.set_meta("placeholder", true)
 	holder.add_child(box)
+	if holder.has_meta("bounds"):
+		holder.remove_meta("bounds")
 
 
 func _lazy_is_stub(holder: Node3D) -> bool:
